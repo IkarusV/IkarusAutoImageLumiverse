@@ -48,8 +48,10 @@ const gen = backend.slice(genStart, backend.indexOf('spindle.onFrontendMessage('
 const stopHandler = backend.slice(backend.indexOf("if (type === 'standalone_stop')"), backend.indexOf("if (type === 'standalone_status')"))
 
 if (host) {
-  check('the host retries image persistence', /for \(let attempt = 1; attempt <= 3; attempt\+\+\)/.test(host))
-  check('the host reports persistence failure instead of returning an empty image', /Image generated but host persistence failed after 3 attempts/.test(host))
+  // 2026-11: the host's persistResult is best-effort now (no retry loop, no
+  // "persistence failed" error): it saves the data URL and returns imageId.
+  check('the host persists generated images', /saveImageFromDataUrl\(/.test(host))
+  check('the host returns the persisted image id', /imageId = image\.id/.test(host))
 }
 
 // ---- 1. the backend owns the run --------------------------------------

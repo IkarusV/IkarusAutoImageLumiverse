@@ -2319,7 +2319,7 @@ var stDataCache = null;
 async function loadData() {
   if (!stDataCache) {
     try {
-      const stored = await spindle.storage.getJson(ST_SNAPSHOT_FILE, { fallback: {} });
+      const stored = await readOwnJson(ST_SNAPSHOT_FILE, {});
       if (stored && typeof stored === "object" && Object.keys(stored).length > 0) {
         seedStData(stored);
         stDataCache = stored;
@@ -2359,15 +2359,85 @@ function deepMerge(base, patch) {
   }
   return out;
 }
+async function readOwnJson(file, fallback) {
+  const uid = userFor();
+  try {
+    if (uid)
+      return await spindle.userStorage.getJson(file, { fallback, userId: uid });
+    return await spindle.storage.getJson(file, { fallback });
+  } catch (err) {
+    log(`could not read ${file}: ${String(err?.message ?? err)}`);
+    return fallback;
+  }
+}
+async function writeOwnJson(file, value, indent = 2) {
+  const uid = userFor();
+  try {
+    if (uid)
+      await spindle.userStorage.setJson(file, value, { indent, userId: uid });
+    else
+      await spindle.storage.setJson(file, value, { indent });
+  } catch (err) {
+    log(`could not write ${file}: ${String(err?.message ?? err)}`);
+  }
+}
+async function writeOwnText(file, text) {
+  const uid = userFor();
+  try {
+    if (uid)
+      await spindle.userStorage.write(file, text, uid);
+    else
+      await spindle.storage.write(file, text);
+  } catch (err) {
+    log(`could not write ${file}: ${String(err?.message ?? err)}`);
+  }
+}
+async function readOwnText(file) {
+  const uid = userFor();
+  try {
+    if (uid)
+      return await spindle.userStorage.read(file, uid);
+    return await spindle.storage.read(file);
+  } catch {
+    return null;
+  }
+}
+async function deleteOwnFile(file) {
+  const uid = userFor();
+  try {
+    if (uid)
+      await spindle.userStorage.delete(file, uid);
+    else
+      await spindle.storage.delete(file);
+  } catch {}
+}
+var settingsLoadedFor = null;
+var settingsLoadedFromDisk = false;
 async function loadSettings() {
-  const stored = await spindle.storage.getJson(SETTINGS_FILE, { fallback: {} });
+  const uid = userFor();
+  const stored = await readOwnJson(SETTINGS_FILE, {});
   settings = deepMerge(clone(DEFAULT_SETTINGS), stored ?? {});
   settings.prefixes = ensurePrefixSettings(settings.prefixes);
+  settingsLoadedFor = uid ?? null;
+  settingsLoadedFromDisk = Object.keys(stored ?? {}).length > 0;
+}
+async function ensureSettingsFor(userId) {
+  if (!userId)
+    return;
+  if (settingsLoadedFor === userId && settingsLoadedFromDisk)
+    return;
+  const stored = await spindle.userStorage.getJson(SETTINGS_FILE, { fallback: {}, userId }).catch(() => ({}));
+  if (!settingsLoadedFromDisk && Object.keys(stored ?? {}).length > 0) {
+    settings = deepMerge(clone(DEFAULT_SETTINGS), stored ?? {});
+    settings.prefixes = ensurePrefixSettings(settings.prefixes);
+  }
+  settingsLoadedFor = userId;
+  settingsLoadedFromDisk = settingsLoadedFromDisk || Object.keys(stored ?? {}).length > 0;
 }
 var RULE_ARRAY_KEYS = ["replacements", "filters"];
 var RULE_ARRAY_SHRINK_FLOOR = 0.5;
 async function saveSettings() {
-  await spindle.storage.setJson(SETTINGS_FILE, settings, { indent: 2 });
+  await writeOwnJson(SETTINGS_FILE, settings, 2);
 }
 function rememberUser(chatId, userId) {
   if (!chatId || !userId)
@@ -2381,16 +2451,48 @@ function rememberUser(chatId, userId) {
   }
   chatUsers.set(chatId, userId);
 }
+function guarded(label, fn) {
+  return (...args) => {
+    fn(...args).catch((err) => {
+      spindle.log.error(`${LOG} ${label} failed: ${String(err?.message ?? err)}`);
+    });
+  };
+}
 function send(payload, userId) {
   const target = userId ?? lastUserId;
   if (!target)
     return;
   spindle.sendToFrontend(payload, target);
 }
+function userFor(prefer) {
+  return prefer || lastUserId || chatUsers.values().next().value || undefined;
+}
+function isScopeError(err) {
+  return /userId is required|operator-scoped/i.test(String(err?.message ?? err));
+}
+async function withUser(userId, fn) {
+  const uid = userFor(userId);
+  if (!uid)
+    return null;
+  try {
+    return await fn(uid);
+  } catch (err) {
+    if (isScopeError(err))
+      return null;
+    throw err;
+  }
+}
 function toast(tone, text, userId) {
   if (settings.hideToasts)
     return;
-  spindle.toast?.[tone]?.(text, { userId });
+  const uid = userFor(userId);
+  if (!uid)
+    return;
+  try {
+    spindle.toast?.[tone]?.(text, { userId: uid });
+  } catch (err) {
+    log(`toast skipped: ${String(err?.message ?? err)}`);
+  }
 }
 function engineContext(chatId, characterId) {
   const key = characterKey(characterId);
@@ -2460,8 +2562,15 @@ function inSceneQueue(task) {
   });
   return run;
 }
-async function getChat(chatId) {
-  return await spindle.chats.get(chatId, chatOwner(chatId) ?? undefined).catch(() => null) ?? null;
+async function getChat(chatId, userId) {
+  const uid = userFor(userId ?? chatOwner(chatId));
+  if (!uid)
+    return null;
+  try {
+    return await spindle.chats.get(chatId, uid) ?? null;
+  } catch {
+    return null;
+  }
 }
 function chatOwner(chatId) {
   return chatUsers.get(chatId) ?? lastUserId;
@@ -2485,7 +2594,7 @@ async function writeSceneLibraryNow(chatId, library) {
   const on = perCardLookup(settings.charSceneEnabled, characterId) === true;
   await spindle.chats.update(chatId, {
     metadata: { ...chat.metadata ?? {}, [SCENE_KEY]: { ...library, enabled: on } }
-  }, chatOwner(chatId) ?? undefined);
+  }, userFor(chatOwner(chatId)) ?? undefined);
 }
 async function writeSceneLibrary(chatId, library) {
   return inSceneQueue(() => writeSceneLibraryNow(chatId, library));
@@ -2740,7 +2849,8 @@ async function askPlannerDispatch(dispatch, owner, signal) {
     const result = await spindle.generate.quiet({
       messages: dispatch.messages,
       connection_id: dispatch.connectionId,
-      parameters: dispatch.parameters
+      parameters: dispatch.parameters,
+      userId: userFor(owner)
     });
     const parts = readGenerationParts(result);
     return { text: parts.content, reasoning: parts.reasoning, via: dispatch.via, presetId: dispatch.presetId, note: dispatch.note };
@@ -2754,7 +2864,8 @@ async function askPlannerDispatch(dispatch, owner, signal) {
       for await (const chunk of spindle.generate.quietStream({
         messages: dispatch.messages,
         connection_id: dispatch.connectionId,
-        parameters: dispatch.parameters
+        parameters: dispatch.parameters,
+        userId: userFor(owner)
       })) {
         if (chunk.type === "token")
           content += chunk.token;
@@ -2786,12 +2897,13 @@ async function askPlanner(input) {
   const dispatch = await runPlanner(input);
   return askPlannerDispatch(dispatch, input.userId, input.signal);
 }
-async function directModelCall(messages, connectionId, parameters, model) {
+async function directModelCall(messages, connectionId, parameters, model, userId) {
   const request = {
     type: "raw",
     messages,
     connection_id: connectionId,
     parameters,
+    ...userId ? { userId } : {},
     ...model ? { model } : {}
   };
   try {
@@ -2846,7 +2958,7 @@ async function askDirectModel(input, userId) {
   const turns = [];
   const maxTurns = Math.max(1, Math.min(20, Math.round(Number(input.maxTurns ?? settingsBlock.maxTurns) || 8)));
   for (let turn = 0;turn < maxTurns; turn++) {
-    const reply = await directModelCall(conversation, connectionId, parameters, model);
+    const reply = await directModelCall(conversation, connectionId, parameters, model, userFor(userId));
     const text = String(reply ?? "").trim();
     turns.push(text);
     if (!text)
@@ -2898,7 +3010,7 @@ async function refreshPlannerOptions(userId) {
     plannerConnections = [];
   }
   try {
-    const listed = await spindle.presets.list({ limit: 200 });
+    const listed = await spindle.presets.list({ limit: 200, userId });
     plannerPresets = toPlannerPresets(listed?.data ?? []);
     plannerPresetsNote = "";
   } catch (err) {
@@ -2910,6 +3022,8 @@ async function refreshPlannerOptions(userId) {
 }
 spindle.registerInterceptor(async (messages, context) => {
   const ctx = context ?? {};
+  if (ctx.userId)
+    lastUserId = ctx.userId;
   if (settings.insertType === "disabled")
     return messages;
   if (!settings.promptInjection?.enabled)
@@ -3057,7 +3171,7 @@ function activeDirectPreset() {
   return presets.find((entry) => entry.id === wanted) ?? presets[0] ?? null;
 }
 async function processMessage(chatId, messageId, persist, userId) {
-  const chat = await spindle.chats.get(chatId);
+  const chat = await getChat(chatId, userId);
   if (!chat)
     return { generated: 0, failed: 0, error: "chat not found" };
   const all = await spindle.chat.getMessages(chatId, { includeExtra: true });
@@ -3169,7 +3283,7 @@ function enqueueWrite(chatId, messageId, content) {
   });
   return next;
 }
-spindle.on("MESSAGE_SENT", async (raw, userId) => {
+spindle.on("MESSAGE_SENT", guarded("MESSAGE_SENT", async (raw, userId) => {
   const payload = raw;
   if (!payload?.chatId || !payload.message || payload.message.is_user)
     return;
@@ -3194,7 +3308,7 @@ spindle.on("MESSAGE_SENT", async (raw, userId) => {
     log(`MESSAGE_SENT handler failed: ${String(err)}`);
     toast("error", `Image generation failed: ${String(err?.message ?? err)}`, owner);
   }
-});
+}));
 var AUTO_SCAN_MIN_LENGTH = 8;
 var scannedText = new Map;
 var autoScanBusy = new Set;
@@ -3345,7 +3459,7 @@ async function runAutoStandalone(key, chatId, messageId, owner) {
       return;
     if (standaloneHandled.get(key) === text)
       return;
-    const chat = await spindle.chats.get(chatId);
+    const chat = await getChat(chatId, owner);
     if (!chat)
       return;
     standaloneHandled.set(key, text);
@@ -3371,9 +3485,7 @@ async function runStandaloneJob(input) {
   }
   startJob(chatId, auto ? "auto" : "manual", count, owner);
   if (settings.standalone.saveRawOutput) {
-    spindle.storage.delete(RAW_OUTPUT_FILE).catch(() => {
-      return;
-    });
+    deleteOwnFile(RAW_OUTPUT_FILE);
   }
   const sceneChat = chatId;
   let sceneScanText = "";
@@ -3397,7 +3509,7 @@ async function runStandaloneJob(input) {
       const messages = await spindle.chat.getMessages(chatId, { includeExtra: false });
       sceneScanText = sceneTriggerSource(...messages.map((message) => message.content));
       trace(`messages ${messages.length}`);
-      const character = await spindle.characters.get(chat.character_id).catch(() => null);
+      const character = await spindle.characters.get(chat.character_id, userFor(owner)).catch(() => null);
       const card = character;
       trace(`card ${card ? String(card.name ?? "?") : "none"}`);
       const context = buildStandaloneContext({
@@ -3449,7 +3561,7 @@ async function runStandaloneJob(input) {
       jobPlannerController = null;
       trace(`planner returned ${String(planned.text ?? "").length} chars`);
       if (settings.standalone.saveRawOutput) {
-        spindle.storage.write(RAW_OUTPUT_FILE, JSON.stringify({
+        writeOwnText(RAW_OUTPUT_FILE, JSON.stringify({
           savedAt: new Date().toISOString(),
           chatId: sceneChat,
           preset: (settings.presets ?? []).find((entry) => entry.id === settings.activePresetId)?.name ?? "(chat default)",
@@ -3460,7 +3572,7 @@ async function runStandaloneJob(input) {
           reply: String(planned.text ?? ""),
           reasoning: String(planned.reasoning ?? ""),
           note: planned.note
-        }, null, 2)).catch((err) => log(`could not save raw output: ${String(err?.message ?? err)}`));
+        }, null, 2));
       }
       if (jobStopRequested) {
         settle("stopped", "Stopped while planning.", undefined);
@@ -3522,7 +3634,7 @@ async function runStandaloneJob(input) {
     const aborted = jobStopRequested || /abort/i.test(message);
     log(`standalone ${requestId} failed: ${message}`);
     if (settings.standalone.saveRawOutput && !aborted) {
-      spindle.storage.write(RAW_OUTPUT_FILE, JSON.stringify({
+      writeOwnText(RAW_OUTPUT_FILE, JSON.stringify({
         savedAt: new Date().toISOString(),
         chatId: sceneChat,
         preset: (settings.presets ?? []).find((entry) => entry.id === settings.activePresetId)?.name ?? "(chat default)",
@@ -3533,7 +3645,7 @@ async function runStandaloneJob(input) {
         reply: "",
         reasoning: "",
         error: message
-      }, null, 2)).catch((writeErr) => log(`could not save raw error: ${String(writeErr?.message ?? writeErr)}`));
+      }, null, 2));
     }
     settle(aborted ? "stopped" : "error", aborted ? "Stopped." : `Error: ${message}`, aborted ? undefined : message);
     send({ type: "standalone_result", requestId, generated, exitStopped: aborted, error: aborted ? undefined : message }, owner);
@@ -3555,7 +3667,7 @@ async function readAutoScanTarget(chatId, messageId) {
     return null;
   }
 }
-spindle.on("MESSAGE_EDITED", async (raw, userId) => {
+spindle.on("MESSAGE_EDITED", guarded("MESSAGE_EDITED", async (raw, userId) => {
   const payload = raw;
   const chatId = payload?.chatId;
   const messageId = payload?.message?.id;
@@ -3569,8 +3681,8 @@ spindle.on("MESSAGE_EDITED", async (raw, userId) => {
   rememberUser(chatId, owner);
   await considerAutoScan(chatId, messageId, owner);
   await considerAutoStandalone(chatId, messageId, owner);
-});
-spindle.on("GENERATION_ENDED", async (raw, userId) => {
+}));
+spindle.on("GENERATION_ENDED", guarded("GENERATION_ENDED", async (raw, userId) => {
   const payload = raw;
   if (!payload?.chatId || !payload.messageId)
     return;
@@ -3582,11 +3694,11 @@ spindle.on("GENERATION_ENDED", async (raw, userId) => {
   rememberUser(payload.chatId, owner);
   await considerAutoScan(payload.chatId, payload.messageId, owner);
   await considerAutoStandalone(payload.chatId, payload.messageId, owner);
-});
+}));
 spindle.on("GENERATION_STOPPED", async (raw, userId) => {
   const payload = raw;
 });
-spindle.on("CHAT_SWITCHED", async (raw, userId) => {
+spindle.on("CHAT_SWITCHED", guarded("CHAT_SWITCHED", async (raw, userId) => {
   const payload = raw;
   const chatId = payload?.chatId ?? null;
   if (!chatId)
@@ -3597,17 +3709,17 @@ spindle.on("CHAT_SWITCHED", async (raw, userId) => {
   lastChatId = chatId;
   rememberUser(chatId, owner);
   await getChat(chatId);
-});
+}));
 async function buildState(chatId) {
   let characterId = null;
   let charName = null;
   let gallery = [];
   if (chatId) {
-    const chat = await spindle.chats.get(chatId);
+    const chat = await getChat(chatId);
     if (chat) {
       characterId = chat.character_id;
       gallery = readGallery(chat);
-      const character = await spindle.characters.get(chat.character_id).catch(() => null);
+      const character = await spindle.characters.get(chat.character_id, userFor()).catch(() => null);
       charName = character?.name ?? null;
     }
   }
@@ -3615,7 +3727,7 @@ async function buildState(chatId) {
   try {
     const imageApi = spindle.imageGen;
     if (imageApi?.listConnections) {
-      const list = await imageApi.listConnections(lastUserId ?? undefined);
+      const list = await imageApi.listConnections(userFor());
       connections = (list ?? []).map((c) => ({
         id: String(c.id ?? ""),
         name: String(c.name ?? c.id ?? ""),
@@ -3624,7 +3736,7 @@ async function buildState(chatId) {
         models: []
       }));
     } else {
-      const list = await spindle.connections.list(lastUserId ?? undefined);
+      const list = await spindle.connections.list(userFor());
       connections = (list ?? []).filter((c) => IMAGE_PROVIDERS.has(String(c.provider ?? "").toLowerCase())).map((c) => ({ id: c.id, name: c.name, provider: c.provider, model: c.model, models: [] }));
     }
     const modelApi = spindle.imageGen;
@@ -3633,7 +3745,7 @@ async function buildState(chatId) {
         if (!connection.id)
           return;
         try {
-          const rows = await modelApi.getModels(connection.id, lastUserId ?? undefined);
+          const rows = await modelApi.getModels(connection.id, userFor());
           const ids = modelIds(rows ?? []);
           connection.models = ids;
         } catch {
@@ -3646,7 +3758,7 @@ async function buildState(chatId) {
     connections = [];
   }
   if (!plannerConnections.length || !plannerPresets.length) {
-    await refreshPlannerOptions(lastUserId ?? "");
+    await refreshPlannerOptions(userFor() ?? "");
   }
   return {
     settings,
@@ -3693,10 +3805,10 @@ async function writeGallery(chatId, entries) {
   if (!chatId)
     return;
   return enqueueGalleryWrite(chatId, async () => {
-    const chat = await spindle.chats.get(chatId);
+    const chat = await getChat(chatId);
     if (!chat)
       return;
-    await spindle.chats.update(chatId, { metadata: withGallery(chat, entries) });
+    await withUser(chatOwner(chatId), (uid) => spindle.chats.update(chatId, { metadata: withGallery(chat, entries) }, uid));
   });
 }
 async function recordImage(chatId, messageId, url, prompt, charId) {
@@ -3706,11 +3818,11 @@ async function recordImage(chatId, messageId, url, prompt, charId) {
     let lastError;
     for (let attempt = 1;attempt <= 3; attempt++) {
       try {
-        const chat = await spindle.chats.get(chatId);
+        const chat = await getChat(chatId);
         if (!chat)
           throw new Error(`chat not found: ${chatId}`);
         const entries = addEntry(readGallery(chat), { url, prompt, messageId, chatId, charId });
-        await spindle.chats.update(chatId, { metadata: withGallery(chat, entries) });
+        await spindle.chats.update(chatId, { metadata: withGallery(chat, entries) }, userFor() ?? undefined);
         return;
       } catch (err) {
         lastError = err;
@@ -3722,7 +3834,7 @@ async function recordImage(chatId, messageId, url, prompt, charId) {
   });
 }
 async function pushGalleryTo(chatId, userId) {
-  const fresh = await spindle.chats.get(chatId).catch(() => null);
+  const fresh = await getChat(chatId, userId);
   send({ type: "gallery", chatId, entries: readGallery(fresh) }, userId ?? null);
 }
 async function generatePlanned(chatId, chat, prompts, userId, progress, shouldStop) {
@@ -3762,576 +3874,576 @@ spindle.onFrontendMessage(async (raw, userId) => {
   const payload = raw;
   lastUserId = userId;
   const type = String(payload?.type ?? "");
-  if (type === "hello") {
-    const chatId = payload.chatId ?? null;
-    if (chatId)
-      lastChatId = chatId;
-    rememberUser(chatId, userId);
-    send({ type: "state", state: await buildState(lastChatId) }, userId);
-    return;
-  }
-  if (type === "save_settings") {
-    const patch = payload.patch ?? {};
-    const rejected = [];
-    for (const key of RULE_ARRAY_KEYS) {
-      const incoming = patch[key];
-      if (!Array.isArray(incoming))
-        continue;
-      const stored = (settings[key] ?? []).length;
-      if (stored > 8 && incoming.length < stored * RULE_ARRAY_SHRINK_FLOOR) {
-        delete patch[key];
-        rejected.push(`${key} ${stored}->${incoming.length}`);
-      }
+  try {
+    await ensureSettingsFor(userId);
+    if (type === "hello") {
+      const chatId = payload.chatId ?? null;
+      if (chatId)
+        lastChatId = chatId;
+      rememberUser(chatId, userId);
+      send({ type: "state", state: await buildState(lastChatId) }, userId);
+      return;
     }
-    if (rejected.length) {
-      log(`save_settings: refused to truncate ${rejected.join(", ")}`);
+    if (type === "save_settings") {
+      const patch = payload.patch ?? {};
+      const rejected = [];
+      for (const key of RULE_ARRAY_KEYS) {
+        const incoming = patch[key];
+        if (!Array.isArray(incoming))
+          continue;
+        const stored = (settings[key] ?? []).length;
+        if (stored > 8 && incoming.length < stored * RULE_ARRAY_SHRINK_FLOOR) {
+          delete patch[key];
+          rejected.push(`${key} ${stored}->${incoming.length}`);
+        }
+      }
+      if (rejected.length) {
+        log(`save_settings: refused to truncate ${rejected.join(", ")}`);
+        if (payload.revision !== undefined) {
+          send({
+            type: "state_saved",
+            requestId: String(payload.requestId ?? ""),
+            revision: Number(payload.revision) || 0,
+            error: `Refused to replace ${rejected.join(", ")}; delete rules one at a time in the editor.`
+          }, userId);
+          return;
+        }
+      }
+      settings = deepMerge(settings, patch);
+      await saveSettings();
       if (payload.revision !== undefined) {
-        send({
-          type: "state_saved",
-          requestId: String(payload.requestId ?? ""),
-          revision: Number(payload.revision) || 0,
-          error: `Refused to replace ${rejected.join(", ")}; delete rules one at a time in the editor.`
-        }, userId);
+        send({ type: "state_saved", requestId: String(payload.requestId ?? ""), revision: Number(payload.revision) || 0 }, userId);
         return;
       }
-    }
-    settings = deepMerge(settings, patch);
-    await saveSettings();
-    if (payload.revision !== undefined) {
-      send({ type: "state_saved", requestId: String(payload.requestId ?? ""), revision: Number(payload.revision) || 0 }, userId);
+      send({ type: "state", state: await buildState(lastChatId) }, userId);
       return;
     }
-    send({ type: "state", state: await buildState(lastChatId) }, userId);
-    return;
-  }
-  if (type === "save_replacement") {
-    const item = payload.item;
-    const requestId = String(payload.requestId ?? "");
-    if (!item?.id) {
-      send({ type: "rule_saved", requestId, kind: "replacement", id: "", error: "The rule arrived without an id." }, userId);
+    if (type === "save_replacement") {
+      const item = payload.item;
+      const requestId = String(payload.requestId ?? "");
+      if (!item?.id) {
+        send({ type: "rule_saved", requestId, kind: "replacement", id: "", error: "The rule arrived without an id." }, userId);
+        return;
+      }
+      const index = settings.replacements.findIndex((r) => r.id === item.id);
+      if (index === -1)
+        settings.replacements.push(item);
+      else
+        settings.replacements[index] = item;
+      await saveSettings();
+      send({ type: "rule_saved", requestId, kind: "replacement", id: item.id }, userId);
       return;
     }
-    const index = settings.replacements.findIndex((r) => r.id === item.id);
-    if (index === -1)
-      settings.replacements.push(item);
-    else
-      settings.replacements[index] = item;
-    await saveSettings();
-    send({ type: "rule_saved", requestId, kind: "replacement", id: item.id }, userId);
-    return;
-  }
-  if (type === "delete_replacement") {
-    const id = String(payload.id ?? "");
-    const requestId = String(payload.requestId ?? "");
-    settings.replacements = settings.replacements.filter((r) => r.id !== id && r.parentId !== id);
-    await saveSettings();
-    send({ type: "rule_saved", requestId, kind: "replacement", id, deleted: true }, userId);
-    return;
-  }
-  if (type === "save_filter") {
-    const item = payload.item;
-    const requestId = String(payload.requestId ?? "");
-    if (!item?.id) {
-      send({ type: "rule_saved", requestId, kind: "filter", id: "", error: "The filter arrived without an id." }, userId);
+    if (type === "delete_replacement") {
+      const id = String(payload.id ?? "");
+      const requestId = String(payload.requestId ?? "");
+      settings.replacements = settings.replacements.filter((r) => r.id !== id && r.parentId !== id);
+      await saveSettings();
+      send({ type: "rule_saved", requestId, kind: "replacement", id, deleted: true }, userId);
       return;
     }
-    const index = settings.filters.findIndex((f) => f.id === item.id);
-    if (index === -1)
-      settings.filters.push(item);
-    else
-      settings.filters[index] = item;
-    await saveSettings();
-    send({ type: "rule_saved", requestId, kind: "filter", id: item.id }, userId);
-    return;
-  }
-  if (type === "delete_filter") {
-    const id = String(payload.id ?? "");
-    const requestId = String(payload.requestId ?? "");
-    settings.filters = settings.filters.filter((f) => f.id !== id);
-    await saveSettings();
-    send({ type: "rule_saved", requestId, kind: "filter", id, deleted: true }, userId);
-    return;
-  }
-  if (type === "direct_catalog") {
-    const requestId = String(payload.requestId ?? "");
-    const url = String(payload.url ?? settings.direct?.browseUrl ?? "");
-    if (!url.trim()) {
-      send({ type: "direct_catalog_result", requestId, catalog: null, error: "Enter the backend URL first" }, userId);
+    if (type === "save_filter") {
+      const item = payload.item;
+      const requestId = String(payload.requestId ?? "");
+      if (!item?.id) {
+        send({ type: "rule_saved", requestId, kind: "filter", id: "", error: "The filter arrived without an id." }, userId);
+        return;
+      }
+      const index = settings.filters.findIndex((f) => f.id === item.id);
+      if (index === -1)
+        settings.filters.push(item);
+      else
+        settings.filters[index] = item;
+      await saveSettings();
+      send({ type: "rule_saved", requestId, kind: "filter", id: item.id }, userId);
       return;
     }
-    try {
-      const kind = String(payload.kind ?? "");
-      if (kind === "comfy") {
+    if (type === "delete_filter") {
+      const id = String(payload.id ?? "");
+      const requestId = String(payload.requestId ?? "");
+      settings.filters = settings.filters.filter((f) => f.id !== id);
+      await saveSettings();
+      send({ type: "rule_saved", requestId, kind: "filter", id, deleted: true }, userId);
+      return;
+    }
+    if (type === "direct_catalog") {
+      const requestId = String(payload.requestId ?? "");
+      const url = String(payload.url ?? settings.direct?.browseUrl ?? "");
+      if (!url.trim()) {
+        send({ type: "direct_catalog_result", requestId, catalog: null, error: "Enter the backend URL first" }, userId);
+        return;
+      }
+      try {
+        const kind = String(payload.kind ?? "");
+        if (kind === "comfy") {
+          try {
+            const comfy = await readComfyCatalog(url.trim());
+            const catalog = {
+              ...emptyCatalog(`ComfyUI server: ${url.trim()}`),
+              models: [...comfy.checkpoints, ...comfy.unets].map((name) => ({ value: name, name, title: name, hash: "" })),
+              vaes: comfy.vaes,
+              samplers: comfy.samplers,
+              schedulers: comfy.schedulers,
+              textEncoders: comfy.clips,
+              presets: comfy.clipTypes,
+              loras: comfy.loras,
+              checkpoints: comfy.checkpoints,
+              unets: comfy.unets
+            };
+            send({ type: "direct_catalog_result", requestId, catalog, note: "comfy" }, userId);
+          } catch (err) {
+            send({ type: "direct_catalog_result", requestId, catalog: null, error: String(err?.message ?? err) }, userId);
+          }
+          return;
+        }
+        const catalog = await readCatalog(url.trim());
+        settings.direct.browseUrl = url.trim();
+        await saveSettings();
+        send({ type: "direct_catalog_result", requestId, catalog }, userId);
+      } catch (err) {
+        send({ type: "direct_catalog_result", requestId, catalog: null, error: String(err?.message ?? err) }, userId);
+      }
+      return;
+    }
+    if (type === "direct_save_preset") {
+      const item = payload.preset;
+      if (!item?.id)
+        return;
+      const list = settings.direct.presets ?? [];
+      const index = list.findIndex((preset) => preset.id === item.id);
+      if (index === -1)
+        list.push(item);
+      else
+        list[index] = item;
+      await saveSettings();
+      send({ type: "state", state: await buildState(lastChatId) }, userId);
+      return;
+    }
+    if (type === "direct_delete_preset") {
+      const id = String(payload.id ?? "");
+      settings.direct.presets = (settings.direct.presets ?? []).filter((preset) => preset.id !== id);
+      if (settings.direct.activePresetId === id)
+        settings.direct.activePresetId = "";
+      await saveSettings();
+      send({ type: "state", state: await buildState(lastChatId) }, userId);
+      return;
+    }
+    if (type === "direct_test") {
+      const requestId = String(payload.requestId ?? "");
+      const id = String(payload.id ?? "");
+      const preset = (settings.direct.presets ?? []).find((item) => item.id === id);
+      if (!preset) {
+        send({ type: "direct_test_result", requestId, ok: false, error: "Preset not found" }, userId);
+        return;
+      }
+      if (preset.kind === "comfy") {
         try {
-          const comfy = await readComfyCatalog(url.trim());
-          const catalog = {
-            ...emptyCatalog(`ComfyUI server: ${url.trim()}`),
-            models: [...comfy.checkpoints, ...comfy.unets].map((name) => ({ value: name, name, title: name, hash: "" })),
-            vaes: comfy.vaes,
-            samplers: comfy.samplers,
-            schedulers: comfy.schedulers,
-            textEncoders: comfy.clips,
-            presets: comfy.clipTypes,
-            loras: comfy.loras,
-            checkpoints: comfy.checkpoints,
-            unets: comfy.unets
-          };
-          send({ type: "direct_catalog_result", requestId, catalog, note: "comfy" }, userId);
+          const values = comfyValues({ preset, prompt: "test", negative: "", width: preset.width || 1024, height: preset.height || 1024 });
+          const prepared = prepareWorkflow(preset, values);
+          if (!prepared.workflow)
+            throw new Error(prepared.error ?? "Workflow could not be prepared");
+          const base = String(preset.apiUrl ?? "").trim().replace(/\/+$/, "");
+          if (!base)
+            throw new Error("Enter the ComfyUI server URL first");
+          await spindle.cors(`${base}/system_stats`, { method: "GET" });
+          const filled = prepared.filled.length ? ` Filled: ${prepared.filled.map((name) => `%${name}%`).join(" ")}.` : " No placeholders used, the workflow is sent as-is.";
+          const unknown = prepared.unknownTokens.length ? ` No value yet for: ${prepared.unknownTokens.map((name) => `%${name}%`).join(" ")}.` : "";
+          send({
+            type: "direct_test_result",
+            requestId,
+            ok: true,
+            note: `Workflow OK, ComfyUI reachable.${filled}${unknown}`
+          }, userId);
         } catch (err) {
-          send({ type: "direct_catalog_result", requestId, catalog: null, error: String(err?.message ?? err) }, userId);
+          send({ type: "direct_test_result", requestId, ok: false, error: String(err?.message ?? err) }, userId);
         }
         return;
       }
-      const catalog = await readCatalog(url.trim());
-      settings.direct.browseUrl = url.trim();
-      await saveSettings();
-      send({ type: "direct_catalog_result", requestId, catalog }, userId);
-    } catch (err) {
-      send({ type: "direct_catalog_result", requestId, catalog: null, error: String(err?.message ?? err) }, userId);
-    }
-    return;
-  }
-  if (type === "direct_save_preset") {
-    const item = payload.preset;
-    if (!item?.id)
-      return;
-    const list = settings.direct.presets ?? [];
-    const index = list.findIndex((preset) => preset.id === item.id);
-    if (index === -1)
-      list.push(item);
-    else
-      list[index] = item;
-    await saveSettings();
-    send({ type: "state", state: await buildState(lastChatId) }, userId);
-    return;
-  }
-  if (type === "direct_delete_preset") {
-    const id = String(payload.id ?? "");
-    settings.direct.presets = (settings.direct.presets ?? []).filter((preset) => preset.id !== id);
-    if (settings.direct.activePresetId === id)
-      settings.direct.activePresetId = "";
-    await saveSettings();
-    send({ type: "state", state: await buildState(lastChatId) }, userId);
-    return;
-  }
-  if (type === "direct_test") {
-    const requestId = String(payload.requestId ?? "");
-    const id = String(payload.id ?? "");
-    const preset = (settings.direct.presets ?? []).find((item) => item.id === id);
-    if (!preset) {
-      send({ type: "direct_test_result", requestId, ok: false, error: "Preset not found" }, userId);
-      return;
-    }
-    if (preset.kind === "comfy") {
       try {
-        const values = comfyValues({ preset, prompt: "test", negative: "", width: preset.width || 1024, height: preset.height || 1024 });
-        const prepared = prepareWorkflow(preset, values);
-        if (!prepared.workflow)
-          throw new Error(prepared.error ?? "Workflow could not be prepared");
-        const base = String(preset.apiUrl ?? "").trim().replace(/\/+$/, "");
-        if (!base)
-          throw new Error("Enter the ComfyUI server URL first");
-        await spindle.cors(`${base}/system_stats`, { method: "GET" });
-        const filled = prepared.filled.length ? ` Filled: ${prepared.filled.map((name) => `%${name}%`).join(" ")}.` : " No placeholders used, the workflow is sent as-is.";
-        const unknown = prepared.unknownTokens.length ? ` No value yet for: ${prepared.unknownTokens.map((name) => `%${name}%`).join(" ")}.` : "";
+        const catalog = await readCatalog(preset.apiUrl);
+        const applied = catalog.currentModel;
         send({
           type: "direct_test_result",
           requestId,
           ok: true,
-          note: `Workflow OK, ComfyUI reachable.${filled}${unknown}`
+          note: `Reachable. ${catalog.models.length} checkpoints, ${catalog.samplers.length} samplers. Loaded: ${applied || "(unknown)"}`
         }, userId);
       } catch (err) {
         send({ type: "direct_test_result", requestId, ok: false, error: String(err?.message ?? err) }, userId);
       }
       return;
     }
-    try {
-      const catalog = await readCatalog(preset.apiUrl);
-      const applied = catalog.currentModel;
-      send({
-        type: "direct_test_result",
-        requestId,
-        ok: true,
-        note: `Reachable. ${catalog.models.length} checkpoints, ${catalog.samplers.length} samplers. Loaded: ${applied || "(unknown)"}`
-      }, userId);
-    } catch (err) {
-      send({ type: "direct_test_result", requestId, ok: false, error: String(err?.message ?? err) }, userId);
-    }
-    return;
-  }
-  if (type === "list_characters") {
-    const requestId = String(payload.requestId ?? "");
-    try {
-      const page = await spindle.characters.list({ limit: 200, userId });
-      send({
-        type: "character_list",
-        requestId,
-        characters: page.data.map((c) => {
-          const record = c;
-          const meta = record.metadata;
-          const avatar = typeof record.avatar_url === "string" && record.avatar_url || typeof record.avatarUrl === "string" && record.avatarUrl || typeof record.avatar === "string" && record.avatar || typeof meta?.avatar === "string" && meta.avatar || null;
-          return { id: c.id, name: c.name, avatar: avatar || null };
-        })
-      }, userId);
-    } catch (err) {
-      send({ type: "character_list", requestId, characters: [], error: String(err?.message ?? err) }, userId);
-    }
-    return;
-  }
-  if (type === "standalone_run") {
-    const p = payload;
-    const requestId = String(p.requestId ?? "");
-    const chatId = String(p.chatId ?? "");
-    (async () => {
+    if (type === "list_characters") {
+      const requestId = String(payload.requestId ?? "");
       try {
-        const chat = chatId ? await spindle.chats.get(chatId) : null;
-        if (!chat) {
-          send({ type: "standalone_result", requestId, generated: 0, exitStopped: false, error: "Chat not found" }, userId);
-          return;
-        }
-        await runStandaloneJob({
-          chatId,
-          chat,
-          request: String(p.request ?? ""),
-          auto: Boolean(p.auto),
-          owner: userId,
-          requestId,
-          prompts: (p.prompts ?? []).filter((entry) => typeof entry === "string" && Boolean(entry.trim()))
-        });
-      } catch (err) {
-        send({ type: "standalone_result", requestId, generated: 0, exitStopped: false, error: String(err?.message ?? err) }, userId);
-      }
-    })();
-    return;
-  }
-  if (type === "standalone_stop") {
-    const p = payload;
-    if (activeJob && p.chatId && activeJob.chatId !== p.chatId) {
-      send({ type: "standalone_job", chatId: p.chatId, job: null }, userId);
-      return;
-    }
-    jobStopRequested = true;
-    try {
-      jobPlannerController?.abort();
-    } catch {}
-    if (activeJob) {
-      activeJob.status = "Stopping.";
-      echoJob(activeJob.chatId);
-      log(`standalone: stop requested at ${activeJob.done}/${activeJob.total}`);
-    } else {
-      send({ type: "standalone_job", chatId: p.chatId ?? null, job: null }, userId);
-    }
-    return;
-  }
-  if (type === "standalone_status") {
-    const chatId = payload.chatId ?? null;
-    send({ type: "standalone_job", chatId, job: activeJob ? { ...activeJob } : null }, userId);
-    return;
-  }
-  if (type === "st_snapshot_get") {
-    const requestId = String(payload.requestId ?? "");
-    (async () => {
-      try {
-        const data = await loadData();
+        const page = await spindle.characters.list({ limit: 200, userId });
         send({
-          type: "st_snapshot_result",
+          type: "character_list",
           requestId,
-          data,
-          counts: countImport(data)
+          characters: page.data.map((c) => {
+            const record = c;
+            const meta = record.metadata;
+            const avatar = typeof record.avatar_url === "string" && record.avatar_url || typeof record.avatarUrl === "string" && record.avatarUrl || typeof record.avatar === "string" && record.avatar || typeof meta?.avatar === "string" && meta.avatar || null;
+            return { id: c.id, name: c.name, avatar: avatar || null };
+          })
         }, userId);
       } catch (err) {
-        send({ type: "st_snapshot_result", requestId, error: String(err?.message ?? err) }, userId);
+        send({ type: "character_list", requestId, characters: [], error: String(err?.message ?? err) }, userId);
       }
-    })();
-    return;
-  }
-  if (type === "st_seed") {
-    const p = payload;
-    const seedKey = "st-seed";
-    const store = seedBuffers.get(seedKey) ?? { parts: [], total: Number(p.total ?? 1) };
-    store.total = Number(p.total ?? store.total ?? 1);
-    store.parts[Number(p.index ?? 0)] = String(p.chunk ?? "");
-    seedBuffers.set(seedKey, store);
-    if (store.parts.filter((part) => typeof part === "string").length >= store.total) {
-      try {
-        const data = JSON.parse(store.parts.join(""));
-        seedStData(data);
-        stDataCache = null;
-        spindle.storage.setJson(ST_SNAPSHOT_FILE, data, { indent: 0 }).catch(() => {
-          return;
-        });
-      } catch {}
-      seedBuffers.delete(seedKey);
+      return;
     }
-    send({ type: "st_seeded", requestId: String(p.requestId ?? "") }, userId);
-    return;
-  }
-  if (type === "st_import") {
-    const p = payload;
-    const requestId = String(p.requestId ?? "");
-    (async () => {
+    if (type === "standalone_run") {
+      const p = payload;
+      const requestId = String(p.requestId ?? "");
+      const chatId = String(p.chatId ?? "");
+      (async () => {
+        try {
+          const chat = chatId ? await getChat(chatId, userId) : null;
+          if (!chat) {
+            send({ type: "standalone_result", requestId, generated: 0, exitStopped: false, error: "Chat not found" }, userId);
+            return;
+          }
+          await runStandaloneJob({
+            chatId,
+            chat,
+            request: String(p.request ?? ""),
+            auto: Boolean(p.auto),
+            owner: userId,
+            requestId,
+            prompts: (p.prompts ?? []).filter((entry) => typeof entry === "string" && Boolean(entry.trim()))
+          });
+        } catch (err) {
+          send({ type: "standalone_result", requestId, generated: 0, exitStopped: false, error: String(err?.message ?? err) }, userId);
+        }
+      })();
+      return;
+    }
+    if (type === "standalone_stop") {
+      const p = payload;
+      if (activeJob && p.chatId && activeJob.chatId !== p.chatId) {
+        send({ type: "standalone_job", chatId: p.chatId, job: null }, userId);
+        return;
+      }
+      jobStopRequested = true;
       try {
-        const incoming = payload.data;
-        const data = incoming && typeof incoming === "object" ? incoming : await loadData();
-        seedStData(data);
-        const counts = countImport(data);
-        const total = Object.values(counts).reduce((sum, n) => sum + Number(n || 0), 0);
-        if (total === 0) {
+        jobPlannerController?.abort();
+      } catch {}
+      if (activeJob) {
+        activeJob.status = "Stopping.";
+        echoJob(activeJob.chatId);
+        log(`standalone: stop requested at ${activeJob.done}/${activeJob.total}`);
+      } else {
+        send({ type: "standalone_job", chatId: p.chatId ?? null, job: null }, userId);
+      }
+      return;
+    }
+    if (type === "standalone_status") {
+      const chatId = payload.chatId ?? null;
+      send({ type: "standalone_job", chatId, job: activeJob ? { ...activeJob } : null }, userId);
+      return;
+    }
+    if (type === "st_snapshot_get") {
+      const requestId = String(payload.requestId ?? "");
+      (async () => {
+        try {
+          const data = await loadData();
+          send({
+            type: "st_snapshot_result",
+            requestId,
+            data,
+            counts: countImport(data)
+          }, userId);
+        } catch (err) {
+          send({ type: "st_snapshot_result", requestId, error: String(err?.message ?? err) }, userId);
+        }
+      })();
+      return;
+    }
+    if (type === "st_seed") {
+      const p = payload;
+      const seedKey = "st-seed";
+      const store = seedBuffers.get(seedKey) ?? { parts: [], total: Number(p.total ?? 1) };
+      store.total = Number(p.total ?? store.total ?? 1);
+      store.parts[Number(p.index ?? 0)] = String(p.chunk ?? "");
+      seedBuffers.set(seedKey, store);
+      if (store.parts.filter((part) => typeof part === "string").length >= store.total) {
+        try {
+          const data = JSON.parse(store.parts.join(""));
+          seedStData(data);
+          stDataCache = null;
+          writeOwnJson(ST_SNAPSHOT_FILE, data, 0);
+        } catch {}
+        seedBuffers.delete(seedKey);
+      }
+      send({ type: "st_seeded", requestId: String(p.requestId ?? "") }, userId);
+      return;
+    }
+    if (type === "st_import") {
+      const p = payload;
+      const requestId = String(p.requestId ?? "");
+      (async () => {
+        try {
+          const incoming = payload.data;
+          const data = incoming && typeof incoming === "object" ? incoming : await loadData();
+          seedStData(data);
+          const counts = countImport(data);
+          const total = Object.values(counts).reduce((sum, n) => sum + Number(n || 0), 0);
+          if (total === 0) {
+            send({
+              type: "st_import_result",
+              requestId,
+              ok: false,
+              counts,
+              error: "No SillyTavern snapshot found. Put your own st-snapshot.json in this extension's storage (built from your SillyTavern settings.json) and try again."
+            }, userId);
+            return;
+          }
+          if (p.dryRun) {
+            send({ type: "st_import_result", requestId, ok: true, counts, matched: [], unmatched: [] }, userId);
+            return;
+          }
+          const page = await spindle.characters.list({ limit: 500, userId });
+          const characters = page.data.map((character) => {
+            const record = character;
+            const avatar = typeof record.avatar_path === "string" && record.avatar_path || typeof record.avatar === "string" && record.avatar || null;
+            return { id: character.id, name: character.name, avatar };
+          });
+          const promptEntries = byCharacterName(data.charPrompts);
+          const prefixEntries = byCharacterName(data.charPrefixes);
+          const slotEntries = byCharacterName(data.activeCharSlot);
+          const ruleEntries = [...data.replacements ?? [], ...data.filters ?? []].filter((rule) => ["char", "character"].includes(String(rule?.scope ?? ""))).map((rule) => {
+            const raw = String(rule?.charId ?? "");
+            return { key: raw, name: stKeyToName(raw) };
+          });
+          const allEntries = [...promptEntries, ...prefixEntries, ...slotEntries, ...ruleEntries].filter((entry) => entry.name.length > 0).map((entry) => ({ key: entry.key, name: entry.name }));
+          const { matched, unmatched } = matchCharacters(allEntries, characters);
+          const idByStName = new Map(matched.map((entry) => [entry.name, entry.characterId]));
+          const charPrompts = {};
+          for (const entry of promptEntries) {
+            const id = idByStName.get(entry.name);
+            if (id)
+              charPrompts[idKey(id)] = entry.value;
+          }
+          const charPrefixes = {};
+          for (const entry of prefixEntries) {
+            const id = idByStName.get(entry.name);
+            if (id)
+              charPrefixes[idKey(id)] = entry.value;
+          }
+          const activeCharSlot = {};
+          for (const entry of slotEntries) {
+            const id = idByStName.get(entry.name);
+            if (id)
+              activeCharSlot[idKey(id)] = entry.value;
+          }
+          const remap = (rule) => {
+            const record = { ...rule };
+            const scope = String(record.scope ?? "");
+            if (scope === "char" || scope === "character") {
+              const id = remapRuleCharacter(record, idByStName);
+              if (!id) {
+                record.scope = "character";
+                record.charId = String(record.charId ?? "");
+                record.orphan = true;
+                return record;
+              }
+              record.charId = id;
+              record.scope = "character";
+              record.orphan = false;
+            } else {
+              record.scope = "global";
+              record.charId = null;
+              record.orphan = false;
+            }
+            return record;
+          };
+          const globals = globalSnapshot();
+          const importedReplacements = (data.replacements ?? []).map(remap).filter((rule) => Boolean(rule));
+          const importedFilters = (data.filters ?? []).map(remap).filter((rule) => Boolean(rule));
+          const replacements = mergeRuleLists(settings.replacements, importedReplacements);
+          const filters = mergeRuleLists(settings.filters, importedFilters);
+          const patch = {
+            presets: globals.presets,
+            replacements,
+            filters,
+            repFolders: globals.repFolders,
+            repCategories: globals.repCategories,
+            folderCategories: globals.folderCategories,
+            characterLibrary: globals.characterLibrary
+          };
+          if (Object.keys(charPrompts).length)
+            patch.charPrompts = { ...settings.charPrompts, ...charPrompts };
+          if (Object.keys(charPrefixes).length)
+            patch.charPrefixes = { ...settings.charPrefixes, ...charPrefixes };
+          if (Object.keys(activeCharSlot).length)
+            patch.activeCharSlot = { ...settings.activeCharSlot, ...activeCharSlot };
+          if (data.promptInjection)
+            patch.promptInjection = data.promptInjection;
+          if (typeof data.negativePrompt === "string")
+            patch.negativePrompt = data.negativePrompt;
+          if (typeof data.maxPerMessage === "number")
+            patch.maxPerMessage = data.maxPerMessage;
+          if (typeof data.autoClean === "boolean")
+            patch.autoClean = data.autoClean;
+          if (typeof data.autoFixPicFormat === "boolean")
+            patch.autoFixPicFormat = data.autoFixPicFormat;
+          if (data.standalone) {
+            patch.standalone = {
+              ...settings.standalone,
+              contextSize: data.standalone.contextSize ?? settings.standalone.contextSize,
+              imageCount: data.standalone.imageCount ?? settings.standalone.imageCount,
+              slideshowSeconds: data.standalone.slideshowSeconds ?? settings.standalone.slideshowSeconds
+            };
+          }
+          settings = deepMerge(settings, patch);
+          await saveSettings();
+          send({ type: "state", state: await buildState(lastChatId) }, userId);
           send({
             type: "st_import_result",
             requestId,
-            ok: false,
+            ok: true,
             counts,
-            error: "No SillyTavern snapshot found. Put your own st-snapshot.json in this extension's storage (built from your SillyTavern settings.json) and try again."
+            matched: matched.map((entry) => ({ name: entry.name, characterName: entry.characterName })),
+            unmatched,
+            patch
           }, userId);
-          return;
+        } catch (err) {
+          send({ type: "st_import_result", requestId, ok: false, error: String(err?.message ?? err) }, userId);
         }
-        if (p.dryRun) {
-          send({ type: "st_import_result", requestId, ok: true, counts, matched: [], unmatched: [] }, userId);
-          return;
-        }
-        const page = await spindle.characters.list({ limit: 500, userId });
-        const characters = page.data.map((character) => {
-          const record = character;
-          const avatar = typeof record.avatar_path === "string" && record.avatar_path || typeof record.avatar === "string" && record.avatar || null;
-          return { id: character.id, name: character.name, avatar };
-        });
-        const promptEntries = byCharacterName(data.charPrompts);
-        const prefixEntries = byCharacterName(data.charPrefixes);
-        const slotEntries = byCharacterName(data.activeCharSlot);
-        const ruleEntries = [...data.replacements ?? [], ...data.filters ?? []].filter((rule) => ["char", "character"].includes(String(rule?.scope ?? ""))).map((rule) => {
-          const raw = String(rule?.charId ?? "");
-          return { key: raw, name: stKeyToName(raw) };
-        });
-        const allEntries = [...promptEntries, ...prefixEntries, ...slotEntries, ...ruleEntries].filter((entry) => entry.name.length > 0).map((entry) => ({ key: entry.key, name: entry.name }));
-        const { matched, unmatched } = matchCharacters(allEntries, characters);
-        const idByStName = new Map(matched.map((entry) => [entry.name, entry.characterId]));
-        const charPrompts = {};
-        for (const entry of promptEntries) {
-          const id = idByStName.get(entry.name);
-          if (id)
-            charPrompts[idKey(id)] = entry.value;
-        }
-        const charPrefixes = {};
-        for (const entry of prefixEntries) {
-          const id = idByStName.get(entry.name);
-          if (id)
-            charPrefixes[idKey(id)] = entry.value;
-        }
-        const activeCharSlot = {};
-        for (const entry of slotEntries) {
-          const id = idByStName.get(entry.name);
-          if (id)
-            activeCharSlot[idKey(id)] = entry.value;
-        }
-        const remap = (rule) => {
-          const record = { ...rule };
-          const scope = String(record.scope ?? "");
-          if (scope === "char" || scope === "character") {
-            const id = remapRuleCharacter(record, idByStName);
-            if (!id) {
-              record.scope = "character";
-              record.charId = String(record.charId ?? "");
-              record.orphan = true;
-              return record;
-            }
-            record.charId = id;
-            record.scope = "character";
-            record.orphan = false;
-          } else {
-            record.scope = "global";
-            record.charId = null;
-            record.orphan = false;
-          }
-          return record;
-        };
-        const globals = globalSnapshot();
-        const importedReplacements = (data.replacements ?? []).map(remap).filter((rule) => Boolean(rule));
-        const importedFilters = (data.filters ?? []).map(remap).filter((rule) => Boolean(rule));
-        const replacements = mergeRuleLists(settings.replacements, importedReplacements);
-        const filters = mergeRuleLists(settings.filters, importedFilters);
-        const patch = {
-          presets: globals.presets,
-          replacements,
-          filters,
-          repFolders: globals.repFolders,
-          repCategories: globals.repCategories,
-          folderCategories: globals.folderCategories,
-          characterLibrary: globals.characterLibrary
-        };
-        if (Object.keys(charPrompts).length)
-          patch.charPrompts = { ...settings.charPrompts, ...charPrompts };
-        if (Object.keys(charPrefixes).length)
-          patch.charPrefixes = { ...settings.charPrefixes, ...charPrefixes };
-        if (Object.keys(activeCharSlot).length)
-          patch.activeCharSlot = { ...settings.activeCharSlot, ...activeCharSlot };
-        if (data.promptInjection)
-          patch.promptInjection = data.promptInjection;
-        if (typeof data.negativePrompt === "string")
-          patch.negativePrompt = data.negativePrompt;
-        if (typeof data.maxPerMessage === "number")
-          patch.maxPerMessage = data.maxPerMessage;
-        if (typeof data.autoClean === "boolean")
-          patch.autoClean = data.autoClean;
-        if (typeof data.autoFixPicFormat === "boolean")
-          patch.autoFixPicFormat = data.autoFixPicFormat;
-        if (data.standalone) {
-          patch.standalone = {
-            ...settings.standalone,
-            contextSize: data.standalone.contextSize ?? settings.standalone.contextSize,
-            imageCount: data.standalone.imageCount ?? settings.standalone.imageCount,
-            slideshowSeconds: data.standalone.slideshowSeconds ?? settings.standalone.slideshowSeconds
-          };
-        }
-        settings = deepMerge(settings, patch);
-        await saveSettings();
-        send({ type: "state", state: await buildState(lastChatId) }, userId);
-        send({
-          type: "st_import_result",
-          requestId,
-          ok: true,
-          counts,
-          matched: matched.map((entry) => ({ name: entry.name, characterName: entry.characterName })),
-          unmatched,
-          patch
-        }, userId);
-      } catch (err) {
-        send({ type: "st_import_result", requestId, ok: false, error: String(err?.message ?? err) }, userId);
-      }
-    })();
-    return;
-  }
-  if (type === "raw_output_get") {
-    const requestId = String(payload.requestId ?? "");
-    try {
-      const raw = await spindle.storage.read(RAW_OUTPUT_FILE);
-      if (!raw.trim()) {
-        send({ type: "raw_output", requestId }, userId);
-        return;
-      }
-      let parsed;
+      })();
+      return;
+    }
+    if (type === "raw_output_get") {
+      const requestId = String(payload.requestId ?? "");
       try {
-        parsed = JSON.parse(raw);
+        const raw = await readOwnText(RAW_OUTPUT_FILE);
+        if (!raw || !raw.trim()) {
+          send({ type: "raw_output", requestId }, userId);
+          return;
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          send({ type: "raw_output", requestId, error: "The saved output is not valid JSON." }, userId);
+          return;
+        }
+        send({ type: "raw_output", requestId, output: parsed }, userId);
       } catch {
-        send({ type: "raw_output", requestId, error: "The saved output is not valid JSON." }, userId);
-        return;
+        send({ type: "raw_output", requestId }, userId);
       }
-      send({ type: "raw_output", requestId, output: parsed }, userId);
-    } catch {
+      return;
+    }
+    if (type === "raw_output_clear") {
+      const requestId = String(payload.requestId ?? "");
+      try {
+        await deleteOwnFile(RAW_OUTPUT_FILE);
+      } catch {}
       send({ type: "raw_output", requestId }, userId);
+      return;
     }
-    return;
-  }
-  if (type === "raw_output_clear") {
-    const requestId = String(payload.requestId ?? "");
-    try {
-      await spindle.storage.delete(RAW_OUTPUT_FILE);
-    } catch {}
-    send({ type: "raw_output", requestId }, userId);
-    return;
-  }
-  if (type === "ask_model") {
-    const p = payload;
-    const requestId = String(p.requestId ?? "");
-    try {
-      const messages = Array.isArray(p.messages) && p.messages.length ? p.messages : [
-        ...p.system ? [{ role: "system", content: String(p.system) }] : [],
-        ...p.user ? [{ role: "user", content: String(p.user) }] : []
-      ];
-      if (!messages.length)
-        throw new Error("The AI editor sent an empty request.");
-      const reply = await askDirectModel({ messages, maxTurns: p.maxTurns }, userId);
-      send({ type: "model_reply", requestId, text: reply.text, turns: reply.turns }, userId);
-    } catch (err) {
-      send({ type: "model_reply", requestId, text: "", error: String(err?.message ?? err) }, userId);
-    }
-    return;
-  }
-  if (type === "planner_options") {
-    const requestId = String(payload.requestId ?? "");
-    await refreshPlannerOptions(userId);
-    send({
-      type: "planner_options_result",
-      requestId,
-      connections: plannerConnections,
-      presets: plannerPresets,
-      note: plannerPresetsNote || undefined
-    }, userId);
-    return;
-  }
-  if (type === "separate_generate") {
-    const p = payload;
-    const requestId = String(p.requestId ?? "");
-    (async () => {
+    if (type === "ask_model") {
+      const p = payload;
+      const requestId = String(p.requestId ?? "");
       try {
-        const chatId = String(p.chatId ?? "");
-        const chat = chatId ? await spindle.chats.get(chatId) : null;
-        if (!chat)
-          throw new Error("Chat not found");
-        const picked = pickPromptPair(String(p.prompt ?? ""), engineContext(chatId, chat.character_id));
-        const prompt = picked.prompt;
-        if (!prompt)
-          throw new Error("Empty prompt after processing");
-        const image = await generateOne(prompt, chat, userId, picked.negative, {
-          chatId,
-          messageId: "",
-          charId: chat.character_id
-        });
-        if (!image?.imageUrl)
-          throw new Error("No image returned");
-        send({ type: "separate_generated", requestId, url: image.imageUrl }, userId);
+        const messages = Array.isArray(p.messages) && p.messages.length ? p.messages : [
+          ...p.system ? [{ role: "system", content: String(p.system) }] : [],
+          ...p.user ? [{ role: "user", content: String(p.user) }] : []
+        ];
+        if (!messages.length)
+          throw new Error("The AI editor sent an empty request.");
+        const reply = await askDirectModel({ messages, maxTurns: p.maxTurns }, userId);
+        send({ type: "model_reply", requestId, text: reply.text, turns: reply.turns }, userId);
       } catch (err) {
-        send({ type: "separate_generated", requestId, error: String(err?.message ?? err) }, userId);
+        send({ type: "model_reply", requestId, text: "", error: String(err?.message ?? err) }, userId);
       }
-    })();
-    return;
-  }
-  if (type === "separate_plan") {
-    const p = payload;
-    const requestId = String(p.requestId ?? "");
-    (async () => {
-      try {
-        const chatId = String(p.chatId ?? "");
-        const messageId = String(p.messageId ?? "");
-        const chat = chatId ? await spindle.chats.get(chatId) : null;
-        if (!chat)
-          throw new Error("Chat not found");
-        const messages = await spindle.chat.getMessages(chatId, { includeExtra: true });
-        const targetIndex = messages.findIndex((m) => m.id === messageId);
-        if (targetIndex === -1)
-          throw new Error("Message not found");
-        const target = messages[targetIndex];
-        const original = String(target.content ?? "");
-        if (!original.trim())
-          throw new Error("The target message is empty");
-        const imageCount = Math.max(1, Math.floor(Number(p.imageCount) || 1));
-        let slots = getSeparateSlots(original, imageCount);
-        if (!slots.length) {
-          slots = Array.from({ length: imageCount }, (_, i) => ({
-            number: i + 1,
-            marker: "",
-            index: original.length + i
-          }));
+      return;
+    }
+    if (type === "planner_options") {
+      const requestId = String(payload.requestId ?? "");
+      await refreshPlannerOptions(userId);
+      send({
+        type: "planner_options_result",
+        requestId,
+        connections: plannerConnections,
+        presets: plannerPresets,
+        note: plannerPresetsNote || undefined
+      }, userId);
+      return;
+    }
+    if (type === "separate_generate") {
+      const p = payload;
+      const requestId = String(p.requestId ?? "");
+      (async () => {
+        try {
+          const chatId = String(p.chatId ?? "");
+          const chat = chatId ? await getChat(chatId, userId) : null;
+          if (!chat)
+            throw new Error("Chat not found");
+          const picked = pickPromptPair(String(p.prompt ?? ""), engineContext(chatId, chat.character_id));
+          const prompt = picked.prompt;
+          if (!prompt)
+            throw new Error("Empty prompt after processing");
+          const image = await generateOne(prompt, chat, userId, picked.negative, {
+            chatId,
+            messageId: "",
+            charId: chat.character_id
+          });
+          if (!image?.imageUrl)
+            throw new Error("No image returned");
+          send({ type: "separate_generated", requestId, url: image.imageUrl }, userId);
+        } catch (err) {
+          send({ type: "separate_generated", requestId, error: String(err?.message ?? err) }, userId);
         }
-        const contextSize = Math.max(0, Number(p.contextSize ?? settings.separate.contextSize ?? 1));
-        const preceding = messages.slice(0, targetIndex).filter((m) => String(m.content ?? "").trim());
-        const contextMessages = contextSize === 0 ? preceding : preceding.slice(-Math.max(0, contextSize - 1));
-        const contextBlock = contextMessages.map((m, i) => `CONTEXT ONLY ${i + 1} (${m.is_user ? "user" : "character"}):
+      })();
+      return;
+    }
+    if (type === "separate_plan") {
+      const p = payload;
+      const requestId = String(p.requestId ?? "");
+      (async () => {
+        try {
+          const chatId = String(p.chatId ?? "");
+          const messageId = String(p.messageId ?? "");
+          const chat = chatId ? await getChat(chatId, userId) : null;
+          if (!chat)
+            throw new Error("Chat not found");
+          const messages = await spindle.chat.getMessages(chatId, { includeExtra: true });
+          const targetIndex = messages.findIndex((m) => m.id === messageId);
+          if (targetIndex === -1)
+            throw new Error("Message not found");
+          const target = messages[targetIndex];
+          const original = String(target.content ?? "");
+          if (!original.trim())
+            throw new Error("The target message is empty");
+          const imageCount = Math.max(1, Math.floor(Number(p.imageCount) || 1));
+          let slots = getSeparateSlots(original, imageCount);
+          if (!slots.length) {
+            slots = Array.from({ length: imageCount }, (_, i) => ({
+              number: i + 1,
+              marker: "",
+              index: original.length + i
+            }));
+          }
+          const contextSize = Math.max(0, Number(p.contextSize ?? settings.separate.contextSize ?? 1));
+          const preceding = messages.slice(0, targetIndex).filter((m) => String(m.content ?? "").trim());
+          const contextMessages = contextSize === 0 ? preceding : preceding.slice(-Math.max(0, contextSize - 1));
+          const contextBlock = contextMessages.map((m, i) => `CONTEXT ONLY ${i + 1} (${m.is_user ? "user" : "character"}):
 ${m.content}`).join(`
 
 ---
 
 `);
-        const slotList = slots.map((slot) => slot.number).join(", ");
-        const sceneScan = sceneTriggerSource(original, ...contextMessages.map((m) => m.content));
-        const sceneText = await scenePromptText(chatId, sceneScan);
-        const systemPrompt = "You are an image prompt planner. Return strict JSON only, with no Markdown or commentary. " + 'Output one object for each requested slot using this exact schema: [{"slot":1,"prompt":"visual description"}]. ' + "The prompt must describe the visual moment immediately before its slot in the target message. " + `Preserve chronological order. Never rewrite the story.
+          const slotList = slots.map((slot) => slot.number).join(", ");
+          const sceneScan = sceneTriggerSource(original, ...contextMessages.map((m) => m.content));
+          const sceneText = await scenePromptText(chatId, sceneScan);
+          const systemPrompt = "You are an image prompt planner. Return strict JSON only, with no Markdown or commentary. " + 'Output one object for each requested slot using this exact schema: [{"slot":1,"prompt":"visual description"}]. ' + "The prompt must describe the visual moment immediately before its slot in the target message. " + `Preserve chronological order. Never rewrite the story.
 
 ` + `Image-prompt guidance:
 ${settings.promptInjection.prompt}` + (sceneText ? `
 
 ${sceneText}` : "");
-        const userPrompt = `Create prompts only for slots ${slotList}. Messages after TARGET MESSAGE are intentionally excluded.
+          const userPrompt = `Create prompts only for slots ${slotList}. Messages after TARGET MESSAGE are intentionally excluded.
 
 ` + `<context>
 ${contextBlock}
@@ -4340,218 +4452,221 @@ ${contextBlock}
 <TARGET_MESSAGE>
 ${original}
 </TARGET_MESSAGE>`;
-        const planned = await askPlanner({ system: systemPrompt, user: userPrompt, chatId, userId });
-        const raw = planned.text;
-        const plan = parseSeparatePromptPlan(raw, slots);
-        if (!plan.length)
-          throw new Error("The planner returned no valid slot prompts");
-        await recordScenePrompts(chatId, plan.map((item) => item.prompt));
-        reviewSceneLibrary(chatId, plan.map((item) => item.prompt), userId).catch((err) => log(`scene review failed: ${String(err?.message ?? err)}`));
-        send({
-          type: "separate_planned",
-          requestId,
-          plan,
-          slots: slots.map((slot) => ({ number: slot.number, marker: slot.marker }))
-        }, userId);
-      } catch (err) {
-        send({ type: "separate_planned", requestId, error: String(err?.message ?? err) }, userId);
-      }
-    })();
-    return;
-  }
-  if (type === "separate_apply") {
-    const p = payload;
-    const chatId = String(p.chatId ?? "");
-    const messageId = String(p.messageId ?? "");
-    (async () => {
-      try {
-        const messages = await spindle.chat.getMessages(chatId, { includeExtra: true });
-        const target = messages.find((m) => m.id === messageId);
-        if (!target)
-          throw new Error("Message not found");
-        let content = String(target.content ?? "");
-        for (const image of p.images ?? []) {
-          const html = `<img src="${image.url}" alt="Generated image ${image.slot}">`;
-          if (image.marker && content.includes(image.marker)) {
-            content = content.replace(image.marker, html);
-          } else {
-            content = `${content}
+          const planned = await askPlanner({ system: systemPrompt, user: userPrompt, chatId, userId });
+          const raw = planned.text;
+          const plan = parseSeparatePromptPlan(raw, slots);
+          if (!plan.length)
+            throw new Error("The planner returned no valid slot prompts");
+          await recordScenePrompts(chatId, plan.map((item) => item.prompt));
+          reviewSceneLibrary(chatId, plan.map((item) => item.prompt), userId).catch((err) => log(`scene review failed: ${String(err?.message ?? err)}`));
+          send({
+            type: "separate_planned",
+            requestId,
+            plan,
+            slots: slots.map((slot) => ({ number: slot.number, marker: slot.marker }))
+          }, userId);
+        } catch (err) {
+          send({ type: "separate_planned", requestId, error: String(err?.message ?? err) }, userId);
+        }
+      })();
+      return;
+    }
+    if (type === "separate_apply") {
+      const p = payload;
+      const chatId = String(p.chatId ?? "");
+      const messageId = String(p.messageId ?? "");
+      (async () => {
+        try {
+          const messages = await spindle.chat.getMessages(chatId, { includeExtra: true });
+          const target = messages.find((m) => m.id === messageId);
+          if (!target)
+            throw new Error("Message not found");
+          let content = String(target.content ?? "");
+          for (const image of p.images ?? []) {
+            const html = `<img src="${image.url}" alt="Generated image ${image.slot}">`;
+            if (image.marker && content.includes(image.marker)) {
+              content = content.replace(image.marker, html);
+            } else {
+              content = `${content}
 
 ${html}`;
+            }
           }
+          await spindle.chat.updateMessage(chatId, messageId, { content });
+          send({ type: "separate_applied", ok: true }, userId);
+        } catch (err) {
+          send({ type: "separate_applied", ok: false, error: String(err?.message ?? err) }, userId);
         }
-        await spindle.chat.updateMessage(chatId, messageId, { content });
-        send({ type: "separate_applied", ok: true }, userId);
-      } catch (err) {
-        send({ type: "separate_applied", ok: false, error: String(err?.message ?? err) }, userId);
-      }
-    })();
-    return;
-  }
-  if (type === "scene_get") {
-    const chatId = String(payload.chatId ?? "");
-    const library = chatId ? await readSceneLibrary(chatId) : null;
-    send({
-      type: "scene_state",
-      chatId,
-      entries: library?.entries ?? [],
-      lastPrompts: library?.lastPrompts ?? [],
-      manual: library?.manual ?? false
-    }, userId);
-    return;
-  }
-  if (type === "scene_save") {
-    const p = payload;
-    const chatId = String(p.chatId ?? "");
-    if (chatId) {
-      await writeSceneLibrary(chatId, {
-        entries: p.entries ?? [],
-        lastPrompts: Array.isArray(p.lastPrompts) ? p.lastPrompts : [],
-        manual: p.manual === true
-      });
-    }
-    if (chatId) {
-      await refreshScenePanel(chatId);
-    } else {
-      send({ type: "scene_state", chatId, entries: [], lastPrompts: [], manual: false }, userId);
-    }
-    return;
-  }
-  if (type === "resolve_chat") {
-    const p = payload;
-    const requestId = String(p.requestId ?? "");
-    const chatId = String(p.chatId ?? "");
-    try {
-      const chat = chatId ? await spindle.chats.get(chatId) : null;
-      if (!chat) {
-        send({ type: "chat_resolved", requestId, characterId: null, charName: null, charAvatar: null }, userId);
-        return;
-      }
-      const character = chat.character_id ? await spindle.characters.get(chat.character_id).catch(() => null) : null;
-      const record = character;
-      const avatar = typeof record?.avatar_path === "string" && record.avatar_path || typeof record?.avatar === "string" && record.avatar || null;
-      send({
-        type: "chat_resolved",
-        requestId,
-        characterId: chat.character_id ?? null,
-        charName: record?.name ?? null,
-        charAvatar: avatar
-      }, userId);
-    } catch (err) {
-      send({
-        type: "chat_resolved",
-        requestId,
-        characterId: null,
-        charName: null,
-        charAvatar: null,
-        error: String(err?.message ?? err)
-      }, userId);
-    }
-    return;
-  }
-  if (type === "standalone_plan") {
-    const p = payload;
-    const requestId = String(p.requestId ?? "");
-    (async () => {
-      try {
-        const chatId = String(p.chatId ?? "");
-        const chat = chatId ? await spindle.chats.get(chatId) : null;
-        if (!chat)
-          throw new Error("Chat not found");
-        const messages = await spindle.chat.getMessages(chatId, { includeExtra: false });
-        const character = await spindle.characters.get(chat.character_id).catch(() => null);
-        const card = character;
-        const context = buildStandaloneContext({
-          messages: messages.map((m) => ({ content: String(m.content ?? ""), is_user: m.is_user })),
-          contextSize: settings.standalone.contextSize,
-          characterCard: card ? {
-            name: card.name ?? null,
-            description: card.description ?? null,
-            personality: card.personality ?? null,
-            scenario: card.scenario ?? null,
-            system_prompt: card.system_prompt ?? null,
-            first_mes: card.first_mes ?? null
-          } : null,
-          includeCharacterCard: settings.standalone.includeCharacterCard,
-          includeFirstMessage: settings.standalone.includeFirstMessage
-        });
-        const count = clampImageCount(settings.standalone.imageCount);
-        const sceneScan = sceneTriggerSource(...messages.map((message) => message.content));
-        const sceneText = await scenePromptText(chatId, sceneScan);
-        const system = buildStandaloneSystemPrompt(buildInjectionText(chat.character_id, sceneText), settings, count);
-        const user = buildStandaloneUserPrompt(String(p.request ?? ""), context, count, Boolean(p.auto));
-        send({ type: "standalone_progress", requestId, phase: "planning", done: 0, total: count }, userId);
-        const planned = await askPlanner({ system, user, chatId, userId });
-        const text = planned.text;
-        send({ type: "standalone_planned", requestId, text }, userId);
-      } catch (err) {
-        send({ type: "standalone_planned", requestId, text: "", error: String(err?.message ?? err) }, userId);
-      }
-    })();
-    return;
-  }
-  if (type === "gallery_get") {
-    const chatId = payload.chatId ?? null;
-    const chat = chatId ? await spindle.chats.get(chatId) : null;
-    send({ type: "gallery", chatId, entries: readGallery(chat) }, userId);
-    return;
-  }
-  if (type === "gallery_add") {
-    const p = payload;
-    if (p.chatId && p.url)
-      await recordImage(p.chatId, p.messageId ?? "", p.url, p.prompt ?? "", null);
-    const chat = p.chatId ? await spindle.chats.get(p.chatId) : null;
-    send({ type: "gallery", chatId: p.chatId ?? null, entries: readGallery(chat) }, userId);
-    return;
-  }
-  if (type === "gallery_remove") {
-    const p = payload;
-    if (p.chatId && p.id) {
-      await enqueueGalleryWrite(p.chatId, async () => {
-        const chat = await spindle.chats.get(p.chatId);
-        if (chat)
-          await spindle.chats.update(p.chatId, { metadata: withGallery(chat, removeEntry(readGallery(chat), p.id)) });
-      });
-    }
-    const chat = p.chatId ? await spindle.chats.get(p.chatId) : null;
-    send({ type: "gallery", chatId: p.chatId ?? null, entries: readGallery(chat) }, userId);
-    return;
-  }
-  if (type === "gallery_clear") {
-    const chatId = payload.chatId ?? "";
-    if (chatId)
-      await writeGallery(chatId, []);
-    send({ type: "gallery", chatId: chatId || null, entries: [] }, userId);
-    return;
-  }
-  if (type === "run_message" || type === "rescan") {
-    const requestId = String(payload.requestId ?? "");
-    const chatId = String(payload.chatId ?? "");
-    if (!chatId)
+      })();
       return;
-    try {
-      if (type === "run_message") {
-        const messageId = String(payload.messageId ?? "");
-        const persist = payload.persist !== false;
-        const result = await processMessage(chatId, messageId, persist, userId);
-        send({ type: "run_result", requestId, generated: result.generated, failed: result.failed, error: result.error }, userId);
-        return;
-      }
-      const count = Math.max(1, Number(payload.count) || 1);
-      const persist = payload.persist !== false;
-      const messages = await spindle.chat.getMessages(chatId, { tail: count * 2, includeExtra: true });
-      const targets = messages.filter((m) => !m.is_user).slice(-count);
-      let generated = 0;
-      let failed = 0;
-      for (const message of targets) {
-        const result = await processMessage(chatId, message.id, persist, userId);
-        generated += result.generated;
-        failed += result.failed;
-      }
-      send({ type: "run_result", requestId, generated, failed }, userId);
-    } catch (err) {
-      send({ type: "run_result", requestId, generated: 0, failed: 0, error: String(err?.message ?? err) }, userId);
     }
+    if (type === "scene_get") {
+      const chatId = String(payload.chatId ?? "");
+      const library = chatId ? await readSceneLibrary(chatId) : null;
+      send({
+        type: "scene_state",
+        chatId,
+        entries: library?.entries ?? [],
+        lastPrompts: library?.lastPrompts ?? [],
+        manual: library?.manual ?? false
+      }, userId);
+      return;
+    }
+    if (type === "scene_save") {
+      const p = payload;
+      const chatId = String(p.chatId ?? "");
+      if (chatId) {
+        await writeSceneLibrary(chatId, {
+          entries: p.entries ?? [],
+          lastPrompts: Array.isArray(p.lastPrompts) ? p.lastPrompts : [],
+          manual: p.manual === true
+        });
+      }
+      if (chatId) {
+        await refreshScenePanel(chatId);
+      } else {
+        send({ type: "scene_state", chatId, entries: [], lastPrompts: [], manual: false }, userId);
+      }
+      return;
+    }
+    if (type === "resolve_chat") {
+      const p = payload;
+      const requestId = String(p.requestId ?? "");
+      const chatId = String(p.chatId ?? "");
+      try {
+        const chat = chatId ? await getChat(chatId, userId) : null;
+        if (!chat) {
+          send({ type: "chat_resolved", requestId, characterId: null, charName: null, charAvatar: null }, userId);
+          return;
+        }
+        const character = chat.character_id ? await spindle.characters.get(chat.character_id, userFor(userId)).catch(() => null) : null;
+        const record = character;
+        const avatar = typeof record?.avatar_path === "string" && record.avatar_path || typeof record?.avatar === "string" && record.avatar || null;
+        send({
+          type: "chat_resolved",
+          requestId,
+          characterId: chat.character_id ?? null,
+          charName: record?.name ?? null,
+          charAvatar: avatar
+        }, userId);
+      } catch (err) {
+        send({
+          type: "chat_resolved",
+          requestId,
+          characterId: null,
+          charName: null,
+          charAvatar: null,
+          error: String(err?.message ?? err)
+        }, userId);
+      }
+      return;
+    }
+    if (type === "standalone_plan") {
+      const p = payload;
+      const requestId = String(p.requestId ?? "");
+      (async () => {
+        try {
+          const chatId = String(p.chatId ?? "");
+          const chat = chatId ? await getChat(chatId, userId) : null;
+          if (!chat)
+            throw new Error("Chat not found");
+          const messages = await spindle.chat.getMessages(chatId, { includeExtra: false });
+          const character = await spindle.characters.get(chat.character_id, userFor(userId)).catch(() => null);
+          const card = character;
+          const context = buildStandaloneContext({
+            messages: messages.map((m) => ({ content: String(m.content ?? ""), is_user: m.is_user })),
+            contextSize: settings.standalone.contextSize,
+            characterCard: card ? {
+              name: card.name ?? null,
+              description: card.description ?? null,
+              personality: card.personality ?? null,
+              scenario: card.scenario ?? null,
+              system_prompt: card.system_prompt ?? null,
+              first_mes: card.first_mes ?? null
+            } : null,
+            includeCharacterCard: settings.standalone.includeCharacterCard,
+            includeFirstMessage: settings.standalone.includeFirstMessage
+          });
+          const count = clampImageCount(settings.standalone.imageCount);
+          const sceneScan = sceneTriggerSource(...messages.map((message) => message.content));
+          const sceneText = await scenePromptText(chatId, sceneScan);
+          const system = buildStandaloneSystemPrompt(buildInjectionText(chat.character_id, sceneText), settings, count);
+          const user = buildStandaloneUserPrompt(String(p.request ?? ""), context, count, Boolean(p.auto));
+          send({ type: "standalone_progress", requestId, phase: "planning", done: 0, total: count }, userId);
+          const planned = await askPlanner({ system, user, chatId, userId });
+          const text = planned.text;
+          send({ type: "standalone_planned", requestId, text }, userId);
+        } catch (err) {
+          send({ type: "standalone_planned", requestId, text: "", error: String(err?.message ?? err) }, userId);
+        }
+      })();
+      return;
+    }
+    if (type === "gallery_get") {
+      const chatId = payload.chatId ?? null;
+      const chat = chatId ? await getChat(chatId, userId) : null;
+      send({ type: "gallery", chatId, entries: readGallery(chat) }, userId);
+      return;
+    }
+    if (type === "gallery_add") {
+      const p = payload;
+      if (p.chatId && p.url)
+        await recordImage(p.chatId, p.messageId ?? "", p.url, p.prompt ?? "", null);
+      const chat = p.chatId ? await getChat(p.chatId, userId) : null;
+      send({ type: "gallery", chatId: p.chatId ?? null, entries: readGallery(chat) }, userId);
+      return;
+    }
+    if (type === "gallery_remove") {
+      const p = payload;
+      if (p.chatId && p.id) {
+        await enqueueGalleryWrite(p.chatId, async () => {
+          const chat = await getChat(p.chatId, userId);
+          if (chat)
+            await spindle.chats.update(p.chatId, { metadata: withGallery(chat, removeEntry(readGallery(chat), p.id)) }, userFor(userId) ?? undefined);
+        });
+      }
+      const chat = p.chatId ? await getChat(p.chatId, userId) : null;
+      send({ type: "gallery", chatId: p.chatId ?? null, entries: readGallery(chat) }, userId);
+      return;
+    }
+    if (type === "gallery_clear") {
+      const chatId = payload.chatId ?? "";
+      if (chatId)
+        await writeGallery(chatId, []);
+      send({ type: "gallery", chatId: chatId || null, entries: [] }, userId);
+      return;
+    }
+    if (type === "run_message" || type === "rescan") {
+      const requestId = String(payload.requestId ?? "");
+      const chatId = String(payload.chatId ?? "");
+      if (!chatId)
+        return;
+      try {
+        if (type === "run_message") {
+          const messageId = String(payload.messageId ?? "");
+          const persist = payload.persist !== false;
+          const result = await processMessage(chatId, messageId, persist, userId);
+          send({ type: "run_result", requestId, generated: result.generated, failed: result.failed, error: result.error }, userId);
+          return;
+        }
+        const count = Math.max(1, Number(payload.count) || 1);
+        const persist = payload.persist !== false;
+        const messages = await spindle.chat.getMessages(chatId, { tail: count * 2, includeExtra: true });
+        const targets = messages.filter((m) => !m.is_user).slice(-count);
+        let generated = 0;
+        let failed = 0;
+        for (const message of targets) {
+          const result = await processMessage(chatId, message.id, persist, userId);
+          generated += result.generated;
+          failed += result.failed;
+        }
+        send({ type: "run_result", requestId, generated, failed }, userId);
+      } catch (err) {
+        send({ type: "run_result", requestId, generated: 0, failed: 0, error: String(err?.message ?? err) }, userId);
+      }
+    }
+  } catch (err) {
+    log(`frontend message ${type} failed: ${String(err?.message ?? err)}`);
   }
 });
 spindle.registerMacro?.({

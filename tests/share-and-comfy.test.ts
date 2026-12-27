@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Shared-build guarantees (2026-12-27).
  *
  * Pinned here:
@@ -117,7 +117,7 @@ const settings = read('src/settings.ts')
   check('privacy: bundled ST snapshot is empty', /export const ST_DATA = \{\}/.test(stData))
   check('privacy: bundled ST snapshot has no data literals', !/replacements"\s*:\s*\[/.test(stData))
   check('privacy: snapshot file name is st-snapshot.json', /ST_SNAPSHOT_FILE = 'st-snapshot\.json'/.test(stAuto))
-  check('privacy: backend reads the snapshot from storage', /spindle\.storage\.getJson<StAutoImageData>\(ST_SNAPSHOT_FILE/.test(backend))
+  check('privacy: backend reads the snapshot from storage', /(spindle\.storage\.getJson<StAutoImageData>|readOwnJson<StAutoImageData>)\(ST_SNAPSHOT_FILE/.test(backend))
   check('privacy: empty snapshot is refused before overwriting settings', /total === 0[\s\S]{0,400}?No SillyTavern snapshot found/.test(backend))
   check('privacy: no personal prompt text in the frontend source', !/CREATIVE DIRECTOR with a camera[\s\S]{0,3000}?ANIMA 3\.8B/.test(frontend))
   check('default prompt: creative director template', /You are a CREATIVE DIRECTOR with a camera/.test(settings))

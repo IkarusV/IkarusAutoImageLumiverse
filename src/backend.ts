@@ -81,7 +81,7 @@ let stDataCache: Awaited<ReturnType<typeof loadStData>> | null = null
 async function loadData() {
   if (!stDataCache) {
     try {
-      const stored = await spindle.storage.getJson<StAutoImageData>(ST_SNAPSHOT_FILE, { fallback: {} as StAutoImageData })
+      const stored = await readOwnJson<StAutoImageData>(ST_SNAPSHOT_FILE, {} as StAutoImageData)
       if (stored && typeof stored === 'object' && Object.keys(stored).length > 0) {
         seedStData(stored)
         stDataCache = stored
@@ -146,12 +146,106 @@ function deepMerge<T>(base: T, patch: unknown): T {
   return out as T
 }
 
+/**
+ * Read a JSON file from the extension's own data folder.
+ *
+ * A GitHub install is operator-scoped: the host treats the extension's data as
+ * per-account, and `spindle.storage` resolves to a shared folder nobody wrote
+ * to. The user's real files (settings.json, st-snapshot.json, the raw output)
+ * live in their personal storage, so every read and write names the user
+ * explicitly and falls back to the shared folder only for user-scoped installs
+ * (where the host fills the owner in itself).
+ */
+async function readOwnJson<T>(file: string, fallback: T): Promise<T> {
+  const uid = userFor()
+  try {
+    if (uid) return await spindle.userStorage.getJson<T>(file, { fallback, userId: uid })
+    return await spindle.storage.getJson<T>(file, { fallback })
+  } catch (err) {
+    log(`could not read ${file}: ${String((err as Error)?.message ?? err)}`)
+    return fallback
+  }
+}
+
+async function writeOwnJson(file: string, value: unknown, indent = 2): Promise<void> {
+  const uid = userFor()
+  try {
+    if (uid) await spindle.userStorage.setJson(file, value, { indent, userId: uid })
+    else await spindle.storage.setJson(file, value, { indent })
+  } catch (err) {
+    log(`could not write ${file}: ${String((err as Error)?.message ?? err)}`)
+  }
+}
+
+async function writeOwnText(file: string, text: string): Promise<void> {
+  const uid = userFor()
+  try {
+    if (uid) await spindle.userStorage.write(file, text, uid)
+    else await spindle.storage.write(file, text)
+  } catch (err) {
+    log(`could not write ${file}: ${String((err as Error)?.message ?? err)}`)
+  }
+}
+
+async function readOwnText(file: string): Promise<string | null> {
+  const uid = userFor()
+  try {
+    if (uid) return await spindle.userStorage.read(file, uid)
+    return await spindle.storage.read(file)
+  } catch {
+    return null
+  }
+}
+
+async function deleteOwnFile(file: string): Promise<void> {
+  const uid = userFor()
+  try {
+    if (uid) await spindle.userStorage.delete(file, uid)
+    else await spindle.storage.delete(file)
+  } catch {
+    /* nothing to delete */
+  }
+}
+
+/**
+ * Load the settings for the account currently in focus.
+ *
+ * At boot an operator-scoped install has no user id yet, so the first read can
+ * only see the shared folder — which is empty for a GitHub install. The real
+ * file lives in the user's own storage, and `ensureSettingsFor` reloads it the
+ * moment the panel says who it is (the first frontend message carries the id).
+ * `settingsLoadedFor` remembers which account's file is in memory so a chat
+ * switch or a second tab never re-reads or overwrites it.
+ */
+let settingsLoadedFor: string | null = null
+let settingsLoadedFromDisk = false
+
 async function loadSettings(): Promise<void> {
-  const stored = await spindle.storage.getJson<Partial<Settings>>(SETTINGS_FILE, { fallback: {} })
+  const uid = userFor()
+  const stored = await readOwnJson<Partial<Settings>>(SETTINGS_FILE, {})
   settings = deepMerge(clone(DEFAULT_SETTINGS), stored ?? {})
   // A settings file written before the global prefixes existed has no shape here;
   // normalising once on load means every reader can trust the fields.
   settings.prefixes = ensurePrefixSettings(settings.prefixes)
+  settingsLoadedFor = uid ?? null
+  settingsLoadedFromDisk = Object.keys(stored ?? {}).length > 0
+}
+
+/** Reload settings from `userId`'s storage if that account's file is not in memory yet. */
+async function ensureSettingsFor(userId: string): Promise<void> {
+  if (!userId) return
+  if (settingsLoadedFor === userId && settingsLoadedFromDisk) return
+  const stored = await spindle.userStorage
+    .getJson<Partial<Settings>>(SETTINGS_FILE, { fallback: {}, userId })
+    .catch(() => ({} as Partial<Settings>))
+  // Never replace what the panel already changed in this session: only fill in
+  // when the in-memory copy is still the untouched default from boot.
+  if (!settingsLoadedFromDisk && Object.keys(stored ?? {}).length > 0) {
+    settings = deepMerge(clone(DEFAULT_SETTINGS), stored ?? {})
+    settings.prefixes = ensurePrefixSettings(settings.prefixes)
+  }
+  settingsLoadedFor = userId
+  settingsLoadedFromDisk = settingsLoadedFromDisk || Object.keys(stored ?? {}).length > 0
 }
 
 /**
@@ -166,7 +260,7 @@ const RULE_ARRAY_KEYS = ['replacements', 'filters'] as const
 const RULE_ARRAY_SHRINK_FLOOR = 0.5
 
 async function saveSettings(): Promise<void> {
-  await spindle.storage.setJson(SETTINGS_FILE, settings, { indent: 2 })
+  await writeOwnJson(SETTINGS_FILE, settings, 2)
 }
 
 function rememberUser(chatId: string | null | undefined, userId: string | null | undefined): void {
@@ -199,9 +293,50 @@ function send(payload: BackendToFrontend, userId?: string | null): void {
   spindle.sendToFrontend(payload as unknown, target)
 }
 
+/**
+ * Resolve the user a per-user host call belongs to.
+ *
+ * A GitHub install is operator-scoped: the host does not know which account
+ * called and rejects any per-user API that arrives without a userId
+ * ("userId is required for operator-scoped extensions"). The userId handed to
+ * our own handlers is therefore the first source, falling back to the last
+ * account that talked to the panel. Every helper below names it explicitly.
+ */
+function userFor(prefer?: string | null): string | undefined {
+  return prefer || lastUserId || chatUsers.values().next().value || undefined
+}
+
+/** True for host errors caused only by a missing/foreign userId (scope, not bug). */
+function isScopeError(err: unknown): boolean {
+  return /userId is required|operator-scoped/i.test(String((err as Error)?.message ?? err))
+}
+
+/**
+ * Run a user-scoped host call. When the extension is user-scoped the host
+ * infers the owner, so a missing id is fine; when it is operator-scoped and no
+ * id is known yet, the call is skipped instead of throwing unhandled (which
+ * would take the whole worker down).
+ */
+async function withUser<T>(userId: string | null | undefined, fn: (uid: string) => Promise<T>): Promise<T | null> {
+  const uid = userFor(userId)
+  if (!uid) return null
+  try {
+    return await fn(uid)
+  } catch (err) {
+    if (isScopeError(err)) return null
+    throw err
+  }
+}
+
 function toast(tone: 'success' | 'info' | 'warning' | 'error', text: string, userId: string): void {
   if (settings.hideToasts) return
-  spindle.toast?.[tone]?.(text, { userId })
+  const uid = userFor(userId)
+  if (!uid) return
+  try {
+    spindle.toast?.[tone]?.(text, { userId: uid })
+  } catch (err) {
+    log(`toast skipped: ${String((err as Error)?.message ?? err)}`)
+  }
 }
 
 // ---------------------------------------------------------------- engine ----
@@ -311,9 +446,15 @@ function inSceneQueue<T>(task: () => Promise<T>): Promise<T> {
   return run
 }
 
-async function getChat(chatId: string): Promise<Awaited<ReturnType<typeof spindle.chats.get>> | null> {
+async function getChat(chatId: string, userId?: string | null): Promise<Awaited<ReturnType<typeof spindle.chats.get>> | null> {
   // Operator-installed extensions must name the owning user on every call.
-  return (await spindle.chats.get(chatId, chatOwner(chatId) ?? undefined).catch(() => null)) ?? null
+  const uid = userFor(userId ?? chatOwner(chatId))
+  if (!uid) return null
+  try {
+    return (await spindle.chats.get(chatId, uid)) ?? null
+  } catch {
+    return null
+  }
 }
 
 function chatMetaKey(chatId: string): string {
@@ -352,7 +493,7 @@ async function writeSceneLibraryNow(chatId: string, library: { entries: SceneEnt
   const on = perCardLookup(settings.charSceneEnabled, characterId) === true
   await spindle.chats.update(chatId, {
     metadata: { ...(chat.metadata ?? {}), [SCENE_KEY]: { ...library, enabled: on } },
-  }, chatOwner(chatId) ?? undefined)
+  }, userFor(chatOwner(chatId)) ?? undefined)
 }
 
 /** Queue-safe external entry point for a library write. */
@@ -723,6 +864,7 @@ async function askPlannerDispatch(
       messages: dispatch.messages,
       connection_id: dispatch.connectionId,
       parameters: dispatch.parameters,
+      userId: userFor(owner),
     } as never)
     const parts = readGenerationParts(result)
     return { text: parts.content, reasoning: parts.reasoning, via: dispatch.via, presetId: dispatch.presetId, note: dispatch.note }
@@ -746,6 +888,7 @@ async function askPlannerDispatch(
         messages: dispatch.messages,
         connection_id: dispatch.connectionId,
         parameters: dispatch.parameters,
+        userId: userFor(owner),
       } as never)) {
         if (chunk.type === 'token') content += chunk.token
         else if (chunk.type === 'reasoning') reasoning += chunk.token
@@ -804,6 +947,7 @@ async function directModelCall(
   connectionId: string | undefined,
   parameters: Record<string, unknown>,
   model: string,
+  userId?: string,
 ): Promise<string> {
   // `raw` reads the model from the REQUEST top level (unlike `quiet`, which
   // reads `parameters.model`): an empty top-level model reached the provider as
@@ -814,6 +958,7 @@ async function directModelCall(
     messages,
     connection_id: connectionId,
     parameters,
+    ...(userId ? { userId } : {}),
     ...(model ? { model } : {}),
   } as never
   try {
@@ -898,7 +1043,7 @@ async function askDirectModel(
   const maxTurns = Math.max(1, Math.min(20, Math.round(Number(input.maxTurns ?? settingsBlock.maxTurns) || 8)))
 
   for (let turn = 0; turn < maxTurns; turn++) {
-    const reply = await directModelCall(conversation, connectionId, parameters, model)
+    const reply = await directModelCall(conversation, connectionId, parameters, model, userFor(userId))
     const text = String(reply ?? '').trim()
     turns.push(text)
     if (!text) break
@@ -960,7 +1105,7 @@ async function refreshPlannerOptions(userId: string): Promise<void> {
   }
 
   try {
-    const listed = (await spindle.presets.list({ limit: 200 })) as unknown as { data?: Array<Record<string, unknown>> }
+    const listed = (await spindle.presets.list({ limit: 200, userId })) as unknown as { data?: Array<Record<string, unknown>> }
     plannerPresets = toPlannerPresets((listed?.data ?? []) as never)
     plannerPresetsNote = ''
   } catch (err) {
@@ -979,7 +1124,10 @@ async function refreshPlannerOptions(userId: string): Promise<void> {
 // ------------------------------------------------------------ interceptor ---
 
 spindle.registerInterceptor(async (messages, context) => {
-  const ctx = (context ?? {}) as { chatId?: string; dryRun?: boolean }
+  const ctx = (context ?? {}) as { chatId?: string; dryRun?: boolean; userId?: string }
+  // The interceptor context always names the account being generated for: it is
+  // the only user id an operator-scoped install gets before the panel speaks.
+  if (ctx.userId) lastUserId = ctx.userId
   if (settings.insertType === 'disabled') return messages
   if (!settings.promptInjection?.enabled) return messages
 
@@ -1239,7 +1387,7 @@ async function processMessage(
   persist: boolean,
   userId: string,
 ): Promise<{ generated: number; failed: number; error?: string }> {
-  const chat = await spindle.chats.get(chatId)
+  const chat = await getChat(chatId, userId)
   if (!chat) return { generated: 0, failed: 0, error: 'chat not found' }
 
   const all = await spindle.chat.getMessages(chatId, { includeExtra: true })
@@ -1387,7 +1535,7 @@ function enqueueWrite(chatId: string, messageId: string, content: string): Promi
 
 // -------------------------------------------------------------- lifecycle ---
 
-spindle.on('MESSAGE_SENT', async (raw: unknown, userId?: string) => {
+spindle.on('MESSAGE_SENT', guarded('MESSAGE_SENT', async (raw: unknown, userId?: string) => {
   const payload = raw as { chatId?: string; message?: { id: string; is_user: boolean } }
   if (!payload?.chatId || !payload.message || payload.message.is_user) return
   if (settings.insertType === 'disabled') return
@@ -1408,7 +1556,7 @@ spindle.on('MESSAGE_SENT', async (raw: unknown, userId?: string) => {
     log(`MESSAGE_SENT handler failed: ${String(err)}`)
     toast('error', `Image generation failed: ${String((err as Error)?.message ?? err)}`, owner)
   }
-})
+}))
 
 /**
  * Auto-scan for finished replies.
@@ -1653,7 +1801,7 @@ async function runAutoStandalone(key: string, chatId: string, messageId: string,
     // a second edit, must not queue another batch.
     if (standaloneHandled.get(key) === text) return
 
-    const chat = await spindle.chats.get(chatId)
+    const chat = await getChat(chatId, owner)
     if (!chat) return
 
     // Mark before generating: generation can take minutes, and a mid-run edit
@@ -1709,7 +1857,7 @@ async function runStandaloneJob(input: {
    * most recent request even if planning fails and nothing is written.
    */
   if (settings.standalone.saveRawOutput) {
-    void spindle.storage.delete(RAW_OUTPUT_FILE).catch(() => undefined)
+    void deleteOwnFile(RAW_OUTPUT_FILE)
   }
   // Captured before any await: the scene review must file into the chat the run
   // started in, even if the user switches chats mid-batch.
@@ -1755,7 +1903,7 @@ async function runStandaloneJob(input: {
       const messages = await spindle.chat.getMessages(chatId, { includeExtra: false })
       sceneScanText = sceneTriggerSource(...messages.map((message) => message.content))
       trace(`messages ${messages.length}`)
-      const character = await spindle.characters.get(chat.character_id).catch(() => null)
+      const character = await spindle.characters.get(chat.character_id, userFor(owner)).catch(() => null)
       const card = character as unknown as Record<string, unknown> | null
       trace(`card ${card ? String(card.name ?? '?') : 'none'}`)
 
@@ -1854,27 +2002,25 @@ async function runStandaloneJob(input: {
        * and it is opt-in because it is the user's chat content.
        */
       if (settings.standalone.saveRawOutput) {
-        void spindle.storage
-          .write(
-            RAW_OUTPUT_FILE,
-            JSON.stringify(
-              {
-                savedAt: new Date().toISOString(),
-                chatId: sceneChat,
-                preset: (settings.presets ?? []).find((entry) => entry.id === settings.activePresetId)?.name ?? '(chat default)',
-                via: dispatch.via,
-                requestMessages: dispatch.messages.length,
-                requestChars: dispatch.messages.reduce((sum, m) => sum + String(m.content ?? '').length, 0),
-                replyChars: String(planned.text ?? '').length,
-                reply: String(planned.text ?? ''),
-                reasoning: String(planned.reasoning ?? ''),
-                note: planned.note,
-              },
-              null,
-              2,
-            ),
-          )
-          .catch((err) => log(`could not save raw output: ${String((err as Error)?.message ?? err)}`))
+        void writeOwnText(
+          RAW_OUTPUT_FILE,
+          JSON.stringify(
+            {
+              savedAt: new Date().toISOString(),
+              chatId: sceneChat,
+              preset: (settings.presets ?? []).find((entry) => entry.id === settings.activePresetId)?.name ?? '(chat default)',
+              via: dispatch.via,
+              requestMessages: dispatch.messages.length,
+              requestChars: dispatch.messages.reduce((sum, m) => sum + String(m.content ?? '').length, 0),
+              replyChars: String(planned.text ?? '').length,
+              reply: String(planned.text ?? ''),
+              reasoning: String(planned.reasoning ?? ''),
+              note: planned.note,
+            },
+            null,
+            2,
+          ),
+        )
       }
       if (jobStopRequested) {
         settle('stopped', 'Stopped while planning.', undefined)
@@ -2000,27 +2146,25 @@ async function runStandaloneJob(input: {
      * that it did.
      */
     if (settings.standalone.saveRawOutput && !aborted) {
-      void spindle.storage
-        .write(
-          RAW_OUTPUT_FILE,
-          JSON.stringify(
-            {
-              savedAt: new Date().toISOString(),
-              chatId: sceneChat,
-              preset: (settings.presets ?? []).find((entry) => entry.id === settings.activePresetId)?.name ?? '(chat default)',
-              via: 'error',
-              requestMessages: 0,
-              requestChars: 0,
-              replyChars: 0,
-              reply: '',
-              reasoning: '',
-              error: message,
-            },
-            null,
-            2,
-          ),
-        )
-        .catch((writeErr) => log(`could not save raw error: ${String((writeErr as Error)?.message ?? writeErr)}`))
+      void writeOwnText(
+        RAW_OUTPUT_FILE,
+        JSON.stringify(
+          {
+            savedAt: new Date().toISOString(),
+            chatId: sceneChat,
+            preset: (settings.presets ?? []).find((entry) => entry.id === settings.activePresetId)?.name ?? '(chat default)',
+            via: 'error',
+            requestMessages: 0,
+            requestChars: 0,
+            replyChars: 0,
+            reply: '',
+            reasoning: '',
+            error: message,
+          },
+          null,
+          2,
+        ),
+      )
     }
     settle(aborted ? 'stopped' : 'error', aborted ? 'Stopped.' : `Error: ${message}`, aborted ? undefined : message)
     send(
@@ -2050,7 +2194,7 @@ async function readAutoScanTarget(chatId: string, messageId: string): Promise<Au
   }
 }
 
-spindle.on('MESSAGE_EDITED', async (raw: unknown, userId?: string) => {
+spindle.on('MESSAGE_EDITED', guarded('MESSAGE_EDITED', async (raw: unknown, userId?: string) => {
   const payload = raw as { chatId?: string; message?: { id: string; is_user: boolean; content?: string } }
   const chatId = payload?.chatId
   const messageId = payload?.message?.id
@@ -2061,9 +2205,9 @@ spindle.on('MESSAGE_EDITED', async (raw: unknown, userId?: string) => {
   rememberUser(chatId, owner)
   await considerAutoScan(chatId, messageId, owner)
   await considerAutoStandalone(chatId, messageId, owner)
-})
+}))
 
-spindle.on('GENERATION_ENDED', async (raw: unknown, userId?: string) => {
+spindle.on('GENERATION_ENDED', guarded('GENERATION_ENDED', async (raw: unknown, userId?: string) => {
   const payload = raw as { chatId?: string; messageId?: string; error?: string }
   if (!payload?.chatId || !payload.messageId) return
   if (payload.error) return
@@ -2072,7 +2216,7 @@ spindle.on('GENERATION_ENDED', async (raw: unknown, userId?: string) => {
   rememberUser(payload.chatId, owner)
   await considerAutoScan(payload.chatId, payload.messageId, owner)
   await considerAutoStandalone(payload.chatId, payload.messageId, owner)
-})
+}))
 
 spindle.on('GENERATION_STOPPED', async (raw: unknown, userId?: string) => {
   const payload = raw as { chatId?: string }
@@ -2083,7 +2227,7 @@ spindle.on('GENERATION_STOPPED', async (raw: unknown, userId?: string) => {
   // busy flag on the next edit.
 })
 
-spindle.on('CHAT_SWITCHED', async (raw: unknown, userId) => {
+spindle.on('CHAT_SWITCHED', guarded('CHAT_SWITCHED', async (raw: unknown, userId) => {
   const payload = raw as { chatId?: string | null }
   const chatId = payload?.chatId ?? null
   if (!chatId) return
@@ -2094,7 +2238,7 @@ spindle.on('CHAT_SWITCHED', async (raw: unknown, userId) => {
   lastChatId = chatId
   rememberUser(chatId, owner)
   await getChat(chatId)
-})
+}))
 
 // ---------------------------------------------------------------- bridge ----
 
@@ -2104,11 +2248,11 @@ async function buildState(chatId: string | null): Promise<BackendState> {
   let gallery: Awaited<ReturnType<typeof readGallery>> = []
 
   if (chatId) {
-    const chat = await spindle.chats.get(chatId)
+    const chat = await getChat(chatId)
     if (chat) {
       characterId = chat.character_id
       gallery = readGallery(chat)
-      const character = await spindle.characters.get(chat.character_id).catch(() => null)
+      const character = await spindle.characters.get(chat.character_id, userFor()).catch(() => null)
       charName = character?.name ?? null
     }
   }
@@ -2120,7 +2264,7 @@ async function buildState(chatId: string | null): Promise<BackendState> {
     // connection with no image provider — appeared in the image picker.
     const imageApi = spindle.imageGen
     if (imageApi?.listConnections) {
-      const list = await imageApi.listConnections(lastUserId ?? undefined)
+      const list = await imageApi.listConnections(userFor())
       connections = (list ?? []).map((c) => ({
         id: String(c.id ?? ''),
         name: String(c.name ?? c.id ?? ''),
@@ -2131,7 +2275,7 @@ async function buildState(chatId: string | null): Promise<BackendState> {
     } else {
       // Fallback for older hosts: filter the generic list to image providers so
       // a text profile can never be selected as an image connection.
-      const list = await spindle.connections.list(lastUserId ?? undefined)
+      const list = await spindle.connections.list(userFor())
       connections = (list ?? [])
         .filter((c) => IMAGE_PROVIDERS.has(String(c.provider ?? '').toLowerCase()))
         .map((c) => ({ id: c.id, name: c.name, provider: c.provider, model: c.model, models: [] as string[] }))
@@ -2149,7 +2293,7 @@ async function buildState(chatId: string | null): Promise<BackendState> {
         connections.slice(0, 24).map(async (connection) => {
           if (!connection.id) return
           try {
-            const rows = await modelApi.getModels!(connection.id, lastUserId ?? undefined)
+            const rows = await modelApi.getModels!(connection.id, userFor())
             const ids = modelIds((rows ?? []) as never)
             connection.models = ids
           } catch {
@@ -2166,7 +2310,7 @@ async function buildState(chatId: string | null): Promise<BackendState> {
   // Planner lists are refreshed on demand; ship whatever is cached so the panel
   // can render its selects immediately after a reload.
   if (!plannerConnections.length || !plannerPresets.length) {
-    await refreshPlannerOptions(lastUserId ?? '')
+    await refreshPlannerOptions(userFor() ?? '')
   }
 
   return {
@@ -2222,9 +2366,9 @@ function enqueueGalleryWrite(chatId: string, task: () => Promise<void>): Promise
 async function writeGallery(chatId: string, entries: ReturnType<typeof readGallery>): Promise<void> {
   if (!chatId) return
   return enqueueGalleryWrite(chatId, async () => {
-    const chat = await spindle.chats.get(chatId)
+    const chat = await getChat(chatId)
     if (!chat) return
-    await spindle.chats.update(chatId, { metadata: withGallery(chat, entries) })
+    await withUser(chatOwner(chatId), (uid) => spindle.chats.update(chatId, { metadata: withGallery(chat, entries) }, uid))
   })
 }
 
@@ -2235,12 +2379,12 @@ async function recordImage(chatId: string, messageId: string, url: string, promp
     let lastError: unknown
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        const chat = await spindle.chats.get(chatId)
+        const chat = await getChat(chatId)
         if (!chat) throw new Error(`chat not found: ${chatId}`)
         // Read inside the per-chat queue. Every append therefore sees the
         // previous append's committed metadata instead of a stale snapshot.
         const entries = addEntry(readGallery(chat), { url, prompt, messageId, chatId, charId })
-        await spindle.chats.update(chatId, { metadata: withGallery(chat, entries) })
+        await spindle.chats.update(chatId, { metadata: withGallery(chat, entries) }, userFor() ?? undefined)
         return
       } catch (err) {
         lastError = err
@@ -2260,7 +2404,7 @@ async function recordImage(chatId: string, messageId: string, url: string, promp
  * one — there is no roleplay bubble here to re-render, so nothing can jump.
  */
 async function pushGalleryTo(chatId: string, userId: string): Promise<void> {
-  const fresh = await spindle.chats.get(chatId).catch(() => null)
+  const fresh = await getChat(chatId, userId)
   send({ type: 'gallery', chatId, entries: readGallery(fresh) }, userId ?? null)
 }
 
@@ -2317,6 +2461,11 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
   const payload = raw as FrontendToBackend & Record<string, unknown>
   lastUserId = userId
   const type = String(payload?.type ?? '')
+  try {
+  // The first message tells us who the user is: now their settings file (which
+  // lives in their own storage, not the shared one an operator-scoped install
+  // starts in) can be loaded before anything reads it.
+  await ensureSettingsFor(userId)
 
   if (type === 'hello') {
     const chatId = (payload as { chatId?: string | null }).chatId ?? null
@@ -2576,7 +2725,7 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
     const chatId = String(p.chatId ?? '')
     void (async () => {
       try {
-        const chat = chatId ? await spindle.chats.get(chatId) : null
+        const chat = chatId ? await getChat(chatId, userId) : null
         if (!chat) {
           send({ type: 'standalone_result', requestId, generated: 0, exitStopped: false, error: 'Chat not found' }, userId)
           return
@@ -2673,7 +2822,7 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
         stDataCache = null
         // Persist the snapshot in the extension's own storage so the import
         // survives a backend restart without re-sending ~1 MB over the bridge.
-        void spindle.storage.setJson(ST_SNAPSHOT_FILE, data, { indent: 0 }).catch(() => undefined)
+        void writeOwnJson(ST_SNAPSHOT_FILE, data, 0)
       } catch {
         /* leave whatever we had */
       }
@@ -2872,8 +3021,8 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
   if (type === 'raw_output_get') {
     const requestId = String((payload as { requestId?: string }).requestId ?? '')
     try {
-      const raw = await spindle.storage.read(RAW_OUTPUT_FILE)
-      if (!raw.trim()) {
+      const raw = await readOwnText(RAW_OUTPUT_FILE)
+      if (!raw || !raw.trim()) {
         send({ type: 'raw_output', requestId }, userId)
         return
       }
@@ -2897,7 +3046,7 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
   if (type === 'raw_output_clear') {
     const requestId = String((payload as { requestId?: string }).requestId ?? '')
     try {
-      await spindle.storage.delete(RAW_OUTPUT_FILE)
+      await deleteOwnFile(RAW_OUTPUT_FILE)
     } catch {
       /* already gone */
     }
@@ -2955,7 +3104,7 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
     void (async () => {
       try {
         const chatId = String(p.chatId ?? '')
-        const chat = chatId ? await spindle.chats.get(chatId) : null
+        const chat = chatId ? await getChat(chatId, userId) : null
         if (!chat) throw new Error('Chat not found')
         const picked = pickPromptPair(String(p.prompt ?? ''), engineContext(chatId, chat.character_id))
         const prompt = picked.prompt
@@ -2984,7 +3133,7 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
       try {
         const chatId = String(p.chatId ?? '')
         const messageId = String(p.messageId ?? '')
-        const chat = chatId ? await spindle.chats.get(chatId) : null
+        const chat = chatId ? await getChat(chatId, userId) : null
         if (!chat) throw new Error('Chat not found')
 
         const messages = await spindle.chat.getMessages(chatId, { includeExtra: true })
@@ -3143,13 +3292,13 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
     const requestId = String(p.requestId ?? '')
     const chatId = String(p.chatId ?? '')
     try {
-      const chat = chatId ? await spindle.chats.get(chatId) : null
+      const chat = chatId ? await getChat(chatId, userId) : null
       if (!chat) {
         send({ type: 'chat_resolved', requestId, characterId: null, charName: null, charAvatar: null }, userId)
         return
       }
       const character = chat.character_id
-        ? await spindle.characters.get(chat.character_id).catch(() => null)
+        ? await spindle.characters.get(chat.character_id, userFor(userId)).catch(() => null)
         : null
       const record = character as unknown as Record<string, unknown> | null
       const avatar =
@@ -3188,11 +3337,11 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
     void (async () => {
       try {
         const chatId = String(p.chatId ?? '')
-        const chat = chatId ? await spindle.chats.get(chatId) : null
+        const chat = chatId ? await getChat(chatId, userId) : null
         if (!chat) throw new Error('Chat not found')
 
         const messages = await spindle.chat.getMessages(chatId, { includeExtra: false })
-        const character = await spindle.characters.get(chat.character_id).catch(() => null)
+        const character = await spindle.characters.get(chat.character_id, userFor(userId)).catch(() => null)
         const card = character as unknown as Record<string, unknown> | null
 
         const context = buildStandaloneContext({
@@ -3238,7 +3387,7 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
 
   if (type === 'gallery_get') {
     const chatId = (payload as { chatId?: string | null }).chatId ?? null
-    const chat = chatId ? await spindle.chats.get(chatId) : null
+    const chat = chatId ? await getChat(chatId, userId) : null
     send({ type: 'gallery', chatId, entries: readGallery(chat) }, userId)
     return
   }
@@ -3246,7 +3395,7 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
   if (type === 'gallery_add') {
     const p = payload as { chatId?: string; messageId?: string; url?: string; prompt?: string }
     if (p.chatId && p.url) await recordImage(p.chatId, p.messageId ?? '', p.url, p.prompt ?? '', null)
-    const chat = p.chatId ? await spindle.chats.get(p.chatId) : null
+    const chat = p.chatId ? await getChat(p.chatId, userId) : null
     send({ type: 'gallery', chatId: p.chatId ?? null, entries: readGallery(chat) }, userId)
     return
   }
@@ -3255,11 +3404,11 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
     const p = payload as { chatId?: string; id?: string }
     if (p.chatId && p.id) {
       await enqueueGalleryWrite(p.chatId, async () => {
-        const chat = await spindle.chats.get(p.chatId!)
-        if (chat) await spindle.chats.update(p.chatId!, { metadata: withGallery(chat, removeEntry(readGallery(chat), p.id!)) })
+        const chat = await getChat(p.chatId!, userId)
+        if (chat) await spindle.chats.update(p.chatId!, { metadata: withGallery(chat, removeEntry(readGallery(chat), p.id!)) }, userFor(userId) ?? undefined)
       })
     }
-    const chat = p.chatId ? await spindle.chats.get(p.chatId) : null
+    const chat = p.chatId ? await getChat(p.chatId, userId) : null
     send({ type: 'gallery', chatId: p.chatId ?? null, entries: readGallery(chat) }, userId)
     return
   }
@@ -3298,6 +3447,11 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
     } catch (err) {
       send({ type: 'run_result', requestId, generated: 0, failed: 0, error: String((err as Error)?.message ?? err) }, userId)
     }
+  }
+  } catch (err) {
+    // A rejection escaping this handler takes the whole worker down (the host
+    // shows "Runtime exited (code=1)"). Log it and keep the process alive.
+    log(`frontend message ${type} failed: ${String((err as Error)?.message ?? err)}`)
   }
 })
 

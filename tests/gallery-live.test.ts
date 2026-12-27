@@ -48,7 +48,7 @@ const gen = backend.slice(genStart, genEnd > genStart ? genStart + 2400 : genSta
 {
   check('the run handler exists', runStart > 0 && run.length > 500, `${run.length} chars`)
   check('a shared generation helper exists', genStart > 0)
-  check('it re-reads the chat before pushing', /pushGalleryTo\(/.test(gen) && /spindle\.chats\.get\(chatId\)/.test(backend))
+  check('it re-reads the chat before pushing', /pushGalleryTo\(/.test(gen) && /(spindle\.chats\.get\(|await getChat\()chatId/.test(backend))
   check('the push helper sends a gallery message', /async function pushGalleryTo\([\s\S]{0,300}?type: 'gallery'/.test(backend))
   check('the helper sends the entries', /entries: readGallery\(fresh\)/.test(backend))
 
