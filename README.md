@@ -9,12 +9,24 @@ It can also be used as a plain inline auto image generator: it detects `[pic pro
 - **Auto Image Detection** - automatically finds `[pic prompt="..."]` tags in AI responses and generates images
 - **Three Generation Modes** - **Together** puts the picture right in the reply, between the paragraphs, like a visual novel. **Separate** generates the images after the message with a second AI call that reads the finished reply. **Standalone** reads the last X messages and generates X images in chronological order, automatically after each reply or manually on demand, without touching the roleplay text
 - **Image Viewer** - standalone mode comes with a resizable, draggable floating viewer, or the same viewer as a gallery tab in the sidebar for people who keep it open next to the chat
+  Floating standalone viewer
+  <img width="1351" height="1052" alt="image" src="https://github.com/user-attachments/assets/88cb97b6-1a0a-4b9a-a852-fd25f98bf16c" />
+
+  Widget viewer
+  <img width="1305" height="1274" alt="image" src="https://github.com/user-attachments/assets/cad25c6d-9af6-4c46-94e6-92842f3ee05c" />
+
+  <img width="501" height="182" alt="image" src="https://github.com/user-attachments/assets/0503d39a-3a34-4232-b5e8-3824fdf00e31" />
+
+  Both come with a diaporama mode that auto switch X delay of second to not have to click next ! Image are saved by chat.
+
 - **Auto Switch** - the Auto checkbox also sits in the gallery tab header, so auto generation can be toggled without opening the studio
 - **Prompt Presets** - save and switch between different prompt injection presets
 - **Prompt Injection Positions** - System, User, AI, Append to User Message, or Macro Mode
 - **Macro Mode** - use `{{ikarus_image_prompt}}` anywhere in your own prompt preset
 - **Auto-Fix Pic Format** - fixes malformed `pic prompt="..."` formats before extraction
 - **Optional `/sd` Filtering** - can also filter native `/sd` and `/imagine` prompts
+  <img width="1000" height="343" alt="image" src="https://github.com/user-attachments/assets/27e356fb-0ea9-48e8-843b-2e88fb2c1b4d" />
+
 - **Character Prompts** - per-character prompt slots (5 per card) plus an appended prefix
 - **Global Prompt Prefix** - a positive/negative prefix applied to every prompt, with reusable named pairs
 - **Text Replacements** - trigger-based find-and-replace for image prompts: swap any word or sentence for your own text, with parent/child rules and trigger groups
@@ -25,6 +37,10 @@ It can also be used as a plain inline auto image generator: it detects `[pic pro
 - **Three Prompt Fields** - Tags (Illustrious), Caption (Anima recommended) and Krea 2 (full natural language): each entry holds one replacement per field, switchable
 - **Double Cleaner** - removes duplicate tags after processing
 - **AI Edit** - ask an AI connection profile to edit, create or delete your character replacements, with a preview before anything is applied
+  <img width="1009" height="260" alt="image" src="https://github.com/user-attachments/assets/78f0f4fe-b811-43a8-aad0-1f1f10e1fe11" />
+  <img width="987" height="952" alt="image" src="https://github.com/user-attachments/assets/a937fedf-ca7c-4658-94e8-9eba15f4d10f" />
+
+
 - **Scene Library** - a per-character notebook of recurring characters, locations and outfits, injected into the prompt with `{SceneCharacterLibrary}` and updated by a review pass
 - **Direct Backends (optional)** - by default images go through Lumiverse's own image generation; on top of that you can bypass Lumiverse and connect the extension directly to Forge Neo or ComfyUI, with multiple presets per connection to switch quickly
 
@@ -52,6 +68,12 @@ It can also be used as a plain inline auto image generator: it detects `[pic pro
 ### Replacements
 
 Replacements are **text replacements**: they find trigger words in the image prompt and swap them for your own text. It does not have to be an image tag; you can replace a name, a sentence, a mistake, whatever you want the model to stop writing itself. The point is to automate a good prompt: the AI writes less and the prompt stays correct for your model, which saves tokens and keeps the wording consistent.
+
+<img width="1127" height="1235" alt="image" src="https://github.com/user-attachments/assets/ff86c39c-266d-4f85-bcb7-e40d06f35bb8" />
+
+<img width="1031" height="1204" alt="image" src="https://github.com/user-attachments/assets/010fb804-8c74-4625-95a6-95de27bf3f85" />
+
+
 
 Example:
 - **Trigger:** `Bloom, Dragon fire Fairy, Bloom winx`
@@ -111,9 +133,14 @@ Create Erza's 5 main armor sets as child replacements of Erza. Each should repla
 
 Images use your Lumiverse image connection by default. If you want, turn on **Direct generation** to connect the extension straight to your own server instead:
 
+<img width="995" height="185" alt="image" src="https://github.com/user-attachments/assets/1187b18c-3427-4292-8a3a-8fa521fb49c5" />
+
+
 - **Forge Neo / A1111** - switches the checkpoint, VAE and sampler for the preset
 - **ComfyUI** - runs your own API-format workflow
 - **FakeForgNeo** - a testing provider for dev purposes
+<img width="1089" height="1129" alt="image" src="https://github.com/user-attachments/assets/4bc2ce50-86d2-4124-8e2f-e38226792251" />
+
 
 Each preset holds one connection and its settings, so you can keep a few (an Anima one, a Krea one...) and switch between them quickly.
 
