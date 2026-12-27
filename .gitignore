@@ -1,0 +1,12 @@
+# Dependencies (recreated by `bun install`)
+node_modules/
+
+# Build/log noise
+*.log
+tsconfig.tsbuildinfo
+
+# Local-only files
+*.bak
+st-snapshot.json
+st-export.json
+storage/

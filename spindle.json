@@ -1,0 +1,25 @@
+{
+  "version": "3.3.0",
+  "name": "Ikarus Auto Image",
+  "identifier": "ikarus_auto_image",
+  "author": "IkarusV",
+  "github": "https://github.com/IkarusV/IkarusAutoImageLumiverse",
+  "homepage": "https://github.com/IkarusV/IkarusAutoImageLumiverse",
+  "description": "Turns [pic prompt=\"...\"] tags into images, with per-chat galleries, per-character prompts, trigger-group replacements, filters, a floating viewer and direct backend presets (Forge Neo, FakeForgNeo, ComfyUI workflows).",
+  "permissions": [
+    "interceptor",
+    "image_gen",
+    "images",
+    "chats",
+    "chat_mutation",
+    "characters",
+    "generation",
+    "presets",
+    "macro_interceptor",
+    "ui_panels",
+    "cors_proxy"
+  ],
+  "entry_backend": "dist/backend.js",
+  "entry_frontend": "dist/frontend.js",
+  "minimum_lumiverse_version": "1.3.0"
+}
