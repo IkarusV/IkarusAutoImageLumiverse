@@ -3256,21 +3256,35 @@ function createManager(deps) {
     ultimateLabel.append(ultimateBox, el("span", "iam-hint", "Ultimate control"));
     controls.appendChild(ultimateLabel);
     root.appendChild(controls);
+    const SAFETY_FLAGS_HINT = "Safety flags: --create Natsu, Gray allows creating those (--create * allows any). --remove Juvia allows removing that rule and its children. Without a flag, creations and removals are ignored.";
+    const sourceRow = el("div", "iam-row");
+    sourceRow.appendChild(el("span", "iam-hint", "Instruction:"));
+    const requestTab = button("My request", () => setUsePreset(false), "iam-btn");
+    const presetTab = button("Saved preset", () => setUsePreset(true), "iam-btn");
+    sourceRow.append(requestTab, presetTab);
+    root.appendChild(sourceRow);
+    const requestWrap = el("div", "iam-card");
+    const request = el("textarea", "iam-area");
+    request.placeholder = "e.g. Create Erza's armour variants as children of Erza. --create Erza";
+    const requestHint = el("div", "iam-hint", SAFETY_FLAGS_HINT);
+    requestWrap.append(el("div", "iam-label", "Your request"), request, requestHint);
+    root.appendChild(requestWrap);
     const presetsBox = el("div", "iam-card");
-    presetsBox.appendChild(el("div", "iam-label", "Macro preset"));
+    presetsBox.appendChild(el("div", "iam-label", "Saved preset (macro)"));
     const presetRow = el("div", "iam-row");
     const presetSelect = el("select", "iam-select");
-    const presetTickLabel = el("label", "iam-row");
-    const presetTick = el("input");
-    presetTick.type = "checkbox";
-    presetTickLabel.append(presetTick, el("span", "iam-hint", "Use this macro for the request"));
-    presetRow.append(presetSelect, presetTickLabel);
+    presetRow.appendChild(presetSelect);
     presetsBox.appendChild(presetRow);
+    const presetEmpty = el("div", "iam-hint");
+    const presetEditor = el("div", "iam-card");
+    presetEditor.style.border = "none";
+    presetEditor.style.padding = "0";
+    presetEditor.style.background = "transparent";
     const presetText = el("textarea", "iam-area");
     presetText.style.minHeight = "120px";
-    presetsBox.appendChild(presetText);
+    presetEditor.appendChild(presetText);
     const presetHint = el("div", "iam-hint", "{{list}} = every caption in this card’s list, {{card}} = the character name. The reply is read back as " + "name(tags…) lines. Replace mode and short tag set below make the first occurrence full and later ones the name only.");
-    presetsBox.appendChild(presetHint);
+    presetEditor.appendChild(presetHint);
     const presetFieldRow = el("div", "iam-row");
     const presetFieldSelect = el("select", "iam-select");
     for (const [value, label] of [
@@ -3296,29 +3310,56 @@ function createManager(deps) {
       presetModeSelect.appendChild(opt);
     }
     presetFieldRow.append(presetFieldSelect, presetModeSelect);
-    presetsBox.appendChild(presetFieldRow);
+    presetEditor.appendChild(presetFieldRow);
     const presetButtons = el("div", "iam-row");
     presetButtons.appendChild(button("Save preset", () => saveActivePreset()));
     presetButtons.appendChild(button("New preset", () => createPreset()));
     presetButtons.appendChild(button("Delete preset", () => deleteActivePreset(), "iam-btn danger"));
-    presetsBox.appendChild(presetButtons);
+    presetEditor.appendChild(presetButtons);
+    presetsBox.append(presetEmpty, presetEditor);
     root.appendChild(presetsBox);
     let activePreset = null;
-    function presetList() {
-      const list = Array.isArray(editor().presets) ? editor().presets : [];
-      if (list.length)
-        return list;
-      const seeded = [{ ...DEFAULT_AI_EDITOR_PRESET }];
-      deps.saveAiEditor({ presets: seeded, activePresetId: seeded[0].id });
-      return seeded;
+    function rawPresetList() {
+      return Array.isArray(editor().presets) ? editor().presets : [];
+    }
+    let usePresetNow = false;
+    function macroPreset() {
+      const list = rawPresetList();
+      const preset = list.find((p) => p.id === presetSelect.value) ?? list.find((p) => p.id === editor().activePresetId) ?? list[0] ?? null;
+      const viewPreset = usePresetNow === true;
+      const active = viewPreset && !!preset && String(preset.prompt ?? "").trim().length > 0;
+      return { list, preset, viewPreset, active };
+    }
+    function setUsePreset(on) {
+      const { list } = macroPreset();
+      usePresetNow = on === true;
+      deps.saveAiEditor({ usePreset: usePresetNow, activePresetId: usePresetNow ? presetSelect.value || list[0]?.id || "" : editor().activePresetId });
+      paintSource();
+    }
+    function paintSource() {
+      const { list, preset, viewPreset, active } = macroPreset();
+      for (const [tab, on] of [[requestTab, !viewPreset], [presetTab, viewPreset]]) {
+        tab.classList.toggle("primary", on);
+        tab.setAttribute("aria-pressed", on ? "true" : "false");
+      }
+      requestWrap.style.display = viewPreset ? "none" : "";
+      presetsBox.style.display = viewPreset ? "" : "none";
+      request.disabled = active;
+      requestHint.textContent = active ? "Using a saved preset as the instruction." : SAFETY_FLAGS_HINT;
+      if (viewPreset) {
+        presetEditor.style.display = "";
+        const empty = !preset || String(preset.prompt ?? "").trim().length === 0;
+        presetEmpty.style.display = empty ? "" : "none";
+        presetEmpty.textContent = empty ? list.length ? "This preset is empty — write its text and Save preset, or switch to “My request”." : "No saved preset yet. Click “New preset” to write one." : "";
+      }
     }
     function paintPresets() {
-      const list = presetList();
+      const list = rawPresetList();
       presetSelect.textContent = "";
       for (const preset of list) {
         const opt = el("option");
         opt.value = preset.id;
-        opt.textContent = preset.name || "(unnamed)";
+        opt.textContent = `${preset.name || "(unnamed)"}${String(preset.prompt ?? "").trim() ? "" : " (empty)"}`;
         presetSelect.appendChild(opt);
       }
       activePreset = list.find((p) => p.id === editor().activePresetId) ?? list[0] ?? null;
@@ -3327,12 +3368,16 @@ function createManager(deps) {
         presetText.value = activePreset.prompt ?? "";
         presetFieldSelect.value = activePreset.field || "caption";
         presetModeSelect.value = activePreset.replaceMode || "first_full";
+      } else {
+        presetText.value = "";
+        presetFieldSelect.value = "caption";
+        presetModeSelect.value = "first_full";
       }
-      presetTick.checked = editor().usePreset === true;
+      paintSource();
     }
     function saveActivePreset() {
-      const list = presetList();
-      const current = list.find((p) => p.id === presetSelect.value) ?? list[0];
+      const list = rawPresetList();
+      const current = list.find((p) => p.id === presetSelect.value) ?? list[0] ?? null;
       if (!current)
         return;
       const updated = {
@@ -3344,54 +3389,42 @@ function createManager(deps) {
       const next = list.map((p) => p.id === current.id ? updated : p);
       deps.saveAiEditor({ presets: next, activePresetId: current.id });
       deps.toast("success", `Saved preset “${updated.name}”.`);
+      paintPresets();
     }
     function createPreset() {
-      const list = presetList();
+      const list = rawPresetList();
       const id = deps.newId();
       const preset = {
         id,
         name: `Preset ${list.length + 1}`,
-        prompt: presetText.value || "{{list}}",
-        field: presetFieldSelect.value,
-        replaceMode: presetModeSelect.value
+        prompt: "",
+        field: "caption",
+        replaceMode: "first_full"
       };
       deps.saveAiEditor({ presets: [...list, preset], activePresetId: id });
       paintPresets();
+      presetText.focus();
     }
     function deleteActivePreset() {
-      const list = presetList();
+      const list = rawPresetList();
       const current = list.find((p) => p.id === presetSelect.value);
       if (!current)
         return;
       const next = list.filter((p) => p.id !== current.id);
-      deps.saveAiEditor({ presets: next, activePresetId: next[0]?.id ?? "" });
+      deps.saveAiEditor({ presets: next, activePresetId: next[0]?.id ?? "", usePreset: next.length ? usePresetNow : false });
       paintPresets();
     }
     presetSelect.addEventListener("change", () => {
       deps.saveAiEditor({ activePresetId: presetSelect.value });
       paintPresets();
     });
-    presetTick.addEventListener("change", () => deps.saveAiEditor({ usePreset: presetTick.checked }));
     presetFieldSelect.addEventListener("change", () => saveActivePreset());
     presetModeSelect.addEventListener("change", () => saveActivePreset());
     paintPresets();
-    const request = el("textarea", "iam-area");
-    request.placeholder = "e.g. Create Erza's armour variants as children of Erza. --create Erza";
-    root.appendChild(request);
-    const requestHint = el("div", "iam-hint", "Safety flags: --create Natsu, Gray allows creating those (--create * allows any). --remove Juvia allows removing that rule and its children. Without a flag, creations and removals are ignored.");
-    root.appendChild(requestHint);
-    const syncRequestForMacro = () => {
-      const macro = editor().usePreset === true;
-      request.disabled = macro;
-      requestHint.textContent = macro ? "A macro preset is ticked: the preset text is the instruction and the built-in JSON format is not used. Untick it to use the request box." : "Safety flags: --create Natsu, Gray allows creating those (--create * allows any). --remove Juvia allows removing that rule and its children. Without a flag, creations and removals are ignored.";
-    };
-    presetTick.addEventListener("change", syncRequestForMacro);
-    syncRequestForMacro();
     const unregisterEditorPainters = registerPainter(() => {
       paintConnections();
       paintModels();
       paintPresets();
-      syncRequestForMacro();
     });
     modal.onDismiss?.(() => unregisterEditorPainters());
     const actions = el("div", "iam-row");
@@ -3414,10 +3447,14 @@ function createManager(deps) {
       return aiEditorCharacterRules(deps.getReplacements(), charId, ultimate);
     }
     async function run() {
-      const macro = editor().usePreset === true;
+      const { preset: chosen, active: macro } = macroPreset();
       const text = request.value.trim();
-      if (!macro && !text) {
-        deps.toast("warning", "Describe what the AI should change");
+      const preset = macro ? chosen : null;
+      if (!preset && !text) {
+        if (usePresetNow)
+          deps.toast("warning", "This saved preset is empty — write it, or type a request");
+        else
+          deps.toast("warning", "Describe what the AI should change");
         return;
       }
       ask.disabled = true;
@@ -3428,10 +3465,7 @@ function createManager(deps) {
         const rules = currentRules();
         let raw = "";
         let result;
-        if (macro) {
-          const preset = presetList().find((p) => p.id === presetSelect.value) ?? activePreset;
-          if (!preset)
-            throw new Error("No macro preset — create one first.");
+        if (preset) {
           const field = preset.field || "caption";
           const listText = buildMacroList(rules, field);
           const userText = applyMacroPrompt(preset.prompt, {
