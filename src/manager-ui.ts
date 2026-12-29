@@ -17,14 +17,11 @@ import {
   aiEditorCharacterRules,
   aiEditorMode,
   aiEditorVisibleRule,
-  applyMacroPrompt,
+  applyPreset,
+  presetRuleLines,
   buildAiEditorPlan,
-  buildAiEditorPlanFromMacro,
-  buildMacroList,
-  buildAiEditorUserPrompt,
-  MACRO_SYSTEM_PROMPT,
+  buildAiEditorTurn,
   parseAiEditorFlags,
-  stripAiEditorFlags,
   aiEditorAssignFields,
   aiEditorSystemPrompt,
   type AiEditorMode,
@@ -1286,196 +1283,121 @@ export function createManager(deps: ManagerDeps): {
     controls.appendChild(ultimateLabel)
     root.appendChild(controls)
 
-    // ---- instruction source: my request or a saved preset ----------------------
-    // Two ways to tell the AI what to change: type a request (the built-in JSON
-    // prompt, the default) or use a saved preset whose text IS the instruction.
-    // The switch is explicit and starts on the request box: opening the editor
-    // never puts you inside a preset, and an empty preset counts as "no preset"
-    // so the textarea stays live instead of being greyed out.
+    // ---- your request + an optional preset in front of it ----------------------
+    // The request box is always the thing you type in. A preset is nothing more
+    // than a block of text placed at the START of your request, like an injection:
+    // "No preset" = only what you typed is sent. The preset never replaces your
+    // request and there is no mode: pick one from the list and it is prepended.
     const SAFETY_FLAGS_HINT =
       'Safety flags: --create Natsu, Gray allows creating those (--create * allows any). --remove Juvia allows removing that rule and its children. Without a flag, creations and removals are ignored.'
 
-    const sourceRow = el('div', 'iam-row')
-    sourceRow.appendChild(el('span', 'iam-hint', 'Instruction:'))
-    const requestTab = button('My request', () => setUsePreset(false), 'iam-btn')
-    const presetTab = button('Saved preset', () => setUsePreset(true), 'iam-btn')
-    sourceRow.append(requestTab, presetTab)
-    root.appendChild(sourceRow)
-
     const requestWrap = el('div', 'iam-card')
     const request = el('textarea', 'iam-area') as HTMLTextAreaElement
-    request.placeholder =
-      "e.g. Create Erza's armour variants as children of Erza. --create Erza"
+    request.placeholder = "e.g. Create Erza's armour variants as children of Erza. --create Erza"
     const requestHint = el('div', 'iam-hint', SAFETY_FLAGS_HINT)
     requestWrap.append(el('div', 'iam-label', 'Your request'), request, requestHint)
     root.appendChild(requestWrap)
 
-    const presetsBox = el('div', 'iam-card')
-    presetsBox.appendChild(el('div', 'iam-label', 'Saved preset (macro)'))
-    const presetRow = el('div', 'iam-row')
+    // One row: the preset dropdown (No preset first) + a disclosure for editing it.
+    const presetsRow = el('div', 'iam-row')
+    presetsRow.appendChild(el('span', 'iam-hint', 'Preset in front of the request:'))
     const presetSelect = el('select', 'iam-select') as HTMLSelectElement
-    presetRow.appendChild(presetSelect)
-    presetsBox.appendChild(presetRow)
-    const presetEmpty = el('div', 'iam-hint')
+    presetsRow.appendChild(presetSelect)
+    const presetToggle = button('Edit presets', () => {}, 'iam-btn')
+    presetsRow.appendChild(presetToggle)
+    root.appendChild(presetsRow)
 
-    const presetEditor = el('div', 'iam-card')
-    presetEditor.style.border = 'none'
-    presetEditor.style.padding = '0'
-    presetEditor.style.background = 'transparent'
+    // What will be prepended: shown as a read-only preview line, never in the box.
+    const presetPreview = el('div', 'iam-hint')
+    root.appendChild(presetPreview)
 
+    // The editor, hidden until "Edit presets" is clicked: one name + text + save/new/delete.
+    const presetEditorBox = el('div', 'iam-card')
+    presetEditorBox.style.display = 'none'
+    const presetName = el('input', 'iam-input') as HTMLInputElement
+    presetName.placeholder = 'Preset name'
     const presetText = el('textarea', 'iam-area') as HTMLTextAreaElement
-    presetText.style.minHeight = '120px'
-    presetEditor.appendChild(presetText)
-    const presetHint = el(
-      'div',
-      'iam-hint',
-      '{{list}} = every caption in this card’s list, {{card}} = the character name. The reply is read back as '
-      + 'name(tags…) lines. Replace mode and short tag set below make the first occurrence full and later ones the name only.',
-    )
-    presetEditor.appendChild(presetHint)
-
-    const presetFieldRow = el('div', 'iam-row')
-    const presetFieldSelect = el('select', 'iam-select') as HTMLSelectElement
-    for (const [value, label] of [
-      ['caption', 'Writes the caption column'],
-      ['replacement', 'Writes the tags column'],
-      ['krea2', 'Writes the Krea 2 column'],
-      ['all', 'Writes all three columns'],
-    ] as Array<[string, string]>) {
-      const opt = el('option') as HTMLOptionElement
-      opt.value = value
-      opt.textContent = label
-      presetFieldSelect.appendChild(opt)
-    }
-    const presetModeSelect = el('select', 'iam-select') as HTMLSelectElement
-    for (const [value, label] of [
-      ['first_full', 'First full, rest dedupe (name only)'],
-      ['first', 'Replace first occurrence only'],
-      ['all', 'Replace every occurrence'],
-    ] as Array<[string, string]>) {
-      const opt = el('option') as HTMLOptionElement
-      opt.value = value
-      opt.textContent = label
-      presetModeSelect.appendChild(opt)
-    }
-    presetFieldRow.append(presetFieldSelect, presetModeSelect)
-    presetEditor.appendChild(presetFieldRow)
-
+    presetText.style.minHeight = '110px'
+    presetText.placeholder = 'Text placed in front of your request. {{card}} = the character name, {{list}} = this card\'s rules.'
     const presetButtons = el('div', 'iam-row')
     presetButtons.appendChild(button('Save preset', () => saveActivePreset()))
     presetButtons.appendChild(button('New preset', () => createPreset()))
     presetButtons.appendChild(button('Delete preset', () => deleteActivePreset(), 'iam-btn danger'))
-    presetEditor.appendChild(presetButtons)
+    presetEditorBox.append(presetName, presetText, presetButtons)
+    root.appendChild(presetEditorBox)
 
-    presetsBox.append(presetEmpty, presetEditor)
-    root.appendChild(presetsBox)
+    let presetsOpen = false
 
-    let activePreset: AiEditorPreset | null = null
-
-    /** The presets exactly as stored — nothing is created behind the user's back. */
-    function rawPresetList(): AiEditorPreset[] {
+    function presetList(): AiEditorPreset[] {
       return Array.isArray(editor().presets) ? editor().presets : []
     }
 
-    /**
-     * Which instruction the editor will send.
-     *
-     * `usePreset` is a session choice: the editor always opens on "My request".
-     * `viewPreset` = the user clicked "Saved preset" in this open instance (the
-     * preset panel is shown, even empty or with no presets yet). `active` =
-     * that view is on AND the chosen preset actually has text — only then is
-     * the saved preset the instruction. An empty preset never locks the editor;
-     * the user can still type a request instead.
-     */
-    let usePresetNow = false
-
-    function macroPreset(): { list: AiEditorPreset[]; preset: AiEditorPreset | null; viewPreset: boolean; active: boolean } {
-      const list = rawPresetList()
-      const preset = list.find((p) => p.id === presetSelect.value) ?? list.find((p) => p.id === editor().activePresetId) ?? list[0] ?? null
-      const viewPreset = usePresetNow === true
-      const active = viewPreset && !!preset && String(preset.prompt ?? '').trim().length > 0
-      return { list, preset, viewPreset, active }
-    }
-
-    /** Flip between the request box and a saved preset (persisted). */
-    function setUsePreset(on: boolean): void {
-      const { list } = macroPreset()
-      usePresetNow = on === true
-      deps.saveAiEditor({ usePreset: usePresetNow, activePresetId: usePresetNow ? (presetSelect.value || list[0]?.id || '') : editor().activePresetId })
-      paintSource()
-    }
-
-    function paintSource(): void {
-      const { list, preset, viewPreset, active } = macroPreset()
-      for (const [tab, on] of [[requestTab, !viewPreset], [presetTab, viewPreset]] as Array<[HTMLButtonElement, boolean]>) {
-        tab.classList.toggle('primary', on)
-        tab.setAttribute('aria-pressed', on ? 'true' : 'false')
-      }
-      // Only the active source is on screen: the preset text is never in your
-      // face while you type a request, and the request box is only disabled
-      // when a non-empty saved preset really is the instruction.
-      requestWrap.style.display = viewPreset ? 'none' : ''
-      presetsBox.style.display = viewPreset ? '' : 'none'
-      request.disabled = active
-      requestHint.textContent = active ? 'Using a saved preset as the instruction.' : SAFETY_FLAGS_HINT
-      if (viewPreset) {
-        presetEditor.style.display = ''
-        const empty = !preset || String(preset.prompt ?? '').trim().length === 0
-        presetEmpty.style.display = empty ? '' : 'none'
-        presetEmpty.textContent = empty
-          ? (list.length ? 'This preset is empty — write its text and Save preset, or switch to “My request”.' : 'No saved preset yet. Click “New preset” to write one.')
-          : ''
-      }
+    /** The preset chosen in the dropdown, or null for "No preset". */
+    function chosenPreset(): AiEditorPreset | null {
+      const id = presetSelect.value
+      if (!id) return null
+      return presetList().find((p) => p.id === id) ?? null
     }
 
     function paintPresets(): void {
-      const list = rawPresetList()
+      const list = presetList()
+      const currentId = editor().activePresetId || ''
       presetSelect.textContent = ''
+      const none = el('option') as HTMLOptionElement
+      none.value = ''
+      none.textContent = 'No preset'
+      presetSelect.appendChild(none)
       for (const preset of list) {
         const opt = el('option') as HTMLOptionElement
         opt.value = preset.id
-        opt.textContent = `${preset.name || '(unnamed)'}${String(preset.prompt ?? '').trim() ? '' : ' (empty)'}`
+        opt.textContent = preset.name || '(unnamed)'
         presetSelect.appendChild(opt)
       }
-      activePreset = list.find((p) => p.id === editor().activePresetId) ?? list[0] ?? null
-      if (activePreset) {
-        presetSelect.value = activePreset.id
-        presetText.value = activePreset.prompt ?? ''
-        presetFieldSelect.value = activePreset.field || 'caption'
-        presetModeSelect.value = activePreset.replaceMode || 'first_full'
-      } else {
-        presetText.value = ''
-        presetFieldSelect.value = 'caption'
-        presetModeSelect.value = 'first_full'
+      presetSelect.value = list.some((p) => p.id === currentId) ? currentId : ''
+      const chosen = chosenPreset()
+      presetName.value = chosen?.name ?? ''
+      presetText.value = chosen?.prompt ?? ''
+      presetEditorBox.style.display = presetsOpen ? '' : 'none'
+      presetToggle.textContent = presetsOpen ? 'Hide presets' : 'Edit presets'
+      paintPresetPreview()
+    }
+
+    function paintPresetPreview(): void {
+      const chosen = chosenPreset()
+      const body = String(chosen?.prompt ?? '').trim()
+      if (!chosen) {
+        presetPreview.textContent = ''
+        return
       }
-      paintSource()
+      if (!body) {
+        presetPreview.textContent = 'This preset is empty — nothing will be put in front of your request.'
+        return
+      }
+      const oneLine = body.replace(/\s+/g, ' ').trim()
+      presetPreview.textContent = `“${chosen.name}” will be put in front of your request: ${oneLine.slice(0, 120)}${oneLine.length > 120 ? '…' : ''}`
     }
 
     function saveActivePreset(): void {
-      const list = rawPresetList()
-      const current = list.find((p) => p.id === presetSelect.value) ?? list[0] ?? null
+      const current = chosenPreset()
       if (!current) return
       const updated: AiEditorPreset = {
         ...current,
+        name: presetName.value.trim() || current.name,
         prompt: presetText.value,
-        field: presetFieldSelect.value,
-        replaceMode: presetModeSelect.value,
       }
-      const next = list.map((p) => (p.id === current.id ? updated : p))
+      const next = presetList().map((p) => (p.id === current.id ? updated : p))
       deps.saveAiEditor({ presets: next, activePresetId: current.id })
       deps.toast('success', `Saved preset “${updated.name}”.`)
       paintPresets()
     }
 
     function createPreset(): void {
-      const list = rawPresetList()
+      const list = presetList()
       const id = deps.newId()
       const preset: AiEditorPreset = {
         id,
-        name: `Preset ${list.length + 1}`,
-        prompt: '',
-        field: 'caption',
-        replaceMode: 'first_full',
+        name: presetName.value.trim() || `Preset ${list.length + 1}`,
+        prompt: presetText.value,
       }
       deps.saveAiEditor({ presets: [...list, preset], activePresetId: id })
       paintPresets()
@@ -1483,11 +1405,10 @@ export function createManager(deps: ManagerDeps): {
     }
 
     function deleteActivePreset(): void {
-      const list = rawPresetList()
-      const current = list.find((p) => p.id === presetSelect.value)
+      const current = chosenPreset()
       if (!current) return
-      const next = list.filter((p) => p.id !== current.id)
-      deps.saveAiEditor({ presets: next, activePresetId: next[0]?.id ?? '', usePreset: next.length ? usePresetNow : false })
+      const next = presetList().filter((p) => p.id !== current.id)
+      deps.saveAiEditor({ presets: next, activePresetId: '' })
       paintPresets()
     }
 
@@ -1495,10 +1416,14 @@ export function createManager(deps: ManagerDeps): {
       deps.saveAiEditor({ activePresetId: presetSelect.value })
       paintPresets()
     })
-    presetFieldSelect.addEventListener('change', () => saveActivePreset())
-    presetModeSelect.addEventListener('change', () => saveActivePreset())
+    presetToggle.addEventListener('click', () => {
+      presetsOpen = !presetsOpen
+      paintPresets()
+    })
 
     paintPresets()
+
+
 
     // The connection list arrives asynchronously after the panel opens: repaint
     // the pickers when it (or anything else in settings) changes, so the modal
@@ -1538,15 +1463,23 @@ export function createManager(deps: ManagerDeps): {
     }
 
     async function run(): Promise<void> {
-      const { preset: chosen, active: macro } = macroPreset()
-      const text = request.value.trim()
-      // A saved preset is used only when the switch is on AND that preset has
-      // text. An empty preset falls back to the request box, so the editor is
-      // never stuck on a dead instruction.
-      const preset = macro ? chosen : null
-      if (!preset && !text) {
-        if (usePresetNow) deps.toast('warning', 'This saved preset is empty — write it, or type a request')
-        else deps.toast('warning', 'Describe what the AI should change')
+      const typed = request.value.trim()
+      const chosen = chosenPreset()
+      const rules = currentRules()
+      // The preset is a block of text put IN FRONT of what the user typed. No
+      // mode, no replacement: "No preset" means only the typed request is sent,
+      // and a preset never stops the request box from working.
+      const presetBody = chosen ? String(chosen.prompt ?? '') : ''
+      const overlay = presetBody.trim()
+        ? applyPreset(presetBody, {
+            card: charName,
+            list: presetRuleLines(rules, 'caption'),
+            listReplacement: presetRuleLines(rules, 'replacement'),
+            listKrea2: presetRuleLines(rules, 'krea2'),
+          })
+        : ''
+      if (!typed && !overlay.trim()) {
+        deps.toast('warning', 'Describe what the AI should change')
         return
       }
       ask.disabled = true
@@ -1555,52 +1488,18 @@ export function createManager(deps: ManagerDeps): {
       status.textContent = 'Waiting for AI…'
 
       try {
-        const rules = currentRules()
-        let raw = ''
-        let result: { plan: PlanItem[]; ignored: string[] }
-
-        if (preset) {
-          // Macro mode: the preset text is the whole instruction, with the
-          // card's list substituted where {{list}} is.
-          const field = preset.field || 'caption'
-          const listText = buildMacroList(rules, field)
-          const userText = applyMacroPrompt(preset.prompt, {
-            card: charName,
-            list: listText,
-            listReplacement: buildMacroList(rules, 'replacement'),
-            listKrea2: buildMacroList(rules, 'krea2'),
-          })
-          const reply = await deps.askModel([
-            { role: 'system', content: MACRO_SYSTEM_PROMPT },
-            { role: 'user', content: userText },
-          ])
-          raw = reply.text
-          const turnsNote = reply.turns.length > 1 ? ` (${reply.turns.length} turns)` : ''
-          result = buildAiEditorPlanFromMacro(raw, preset, rules)
-          pending = result.plan
-          renderPreview(result.plan, result.ignored)
-          apply.disabled = result.plan.length === 0
-          const preview = String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, 180)
-          status.textContent = result.plan.length
-            ? `${result.plan.length} change(s) ready${turnsNote} — review, then apply.`
-            : preview
-              ? `No applicable changes${turnsNote}. Reply began: "${preview}"`
-              : `No applicable changes${turnsNote}. The model returned an empty reply.`
-          return
-        }
-
         const byId = new Map(rules.map((rule) => [rule.id, rule]))
         const visible = rules.map((rule) => aiEditorVisibleRule(rule, mode, ultimate, byId))
         const system = aiEditorSystemPrompt(mode, ultimate)
-        const user = buildAiEditorUserPrompt(charName, visible, text)
+        const user = buildAiEditorTurn(charName, visible, typed, overlay)
 
         const reply = await deps.askModel([
           { role: 'system', content: system },
           { role: 'user', content: user },
         ])
-        raw = reply.text
-        const flags = parseAiEditorFlags(text)
-        result = buildAiEditorPlan(raw, mode, flags, rules, ultimate)
+        const raw = reply.text
+        const flags = parseAiEditorFlags(`${overlay}\n${typed}`)
+        const result = buildAiEditorPlan(raw, mode, flags, rules, ultimate)
         const turnsNote = reply.turns.length > 1 ? ` (${reply.turns.length} turns)` : ''
 
         pending = result.plan

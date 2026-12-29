@@ -424,17 +424,15 @@ export interface AiEditorSettings {
   /** Empty or 0 = the connection's own limit. */
   maxTokens: number
   /**
-   * Saved task prompts ("macro presets"). A preset is the instruction text the
-   * editor sends as the user turn, with `{{list}}` standing for the current
-   * rules. One is ticked as active, so the same wording is reused every time.
+   * Saved presets. A preset is simply a block of text placed in front of
+   * whatever the user types in the request box (prompt-injection style).
+   * `activePresetId` is the chosen one, '' = None.
    */
   presets: AiEditorPreset[]
   activePresetId: string
   /**
-   * When true and a preset is active, the editor sends the macro text as the
-   * whole request (after substituting the list) instead of the built-in
-   * engineer prompt. Unchecked = use the built-in prompt and the preset is
-   * only inserted into the text box.
+   * Legacy flag from the old macro-mode design (a preset replaced the request
+   * and disabled the box). Unused now: kept so old settings files still load.
    */
   usePreset: boolean
   /**
@@ -447,38 +445,11 @@ export interface AiEditorSettings {
 export interface AiEditorPreset {
   id: string
   name: string
-  /** Task text; `{{list}}` and `{{card}}` are replaced at send time. */
+  /** Text placed in front of the request; `{{list}}` and `{{card}}` are replaced at send time. */
   prompt: string
-  /** Replacement mode applied to every rule the plan touches. '' = leave. */
-  replaceMode: string
-  /** Replacement field the macro result lands in: tags | caption | krea2 | all. */
-  field: string
-}
-
-export const DEFAULT_AI_EDITOR_PRESET: AiEditorPreset = {
-  id: 'macro_default',
-  name: 'Caption cleanup (character list)',
-  prompt: [
-    'You are given the list of captions of every character of the current card and a list of corrections to apply.',
-    '',
-    'Use a different format than the raw list: first the character name, then the rest in parentheses.',
-    'Example input:',
-    '"tokisaki kurumi, date a live, 1girl, lolita hairband, heterochromia, red eyes, yellow eyes, clock eyes, black hair, long hair, twintails, medium breasts, large breasts, cleavage, bare shoulders"',
-    'Example output:',
-    'tokisaki kurumi(date a live, heterochromia, red eyes, yellow eyes, clock eyes, black hair, long hair, twintails, medium breasts, large breasts,)',
-    '',
-    'Rules:',
-    '- Keep the character name first, then parentheses with the remaining tags, comma separated, ending with a comma before the closing parenthesis.',
-    '- Remove 1girl, cleavage, and any body-size/age wording that is not essential.',
-    '- Remove hats and clothing; keep small accessories such as hair pin, hair ribbon, bunny ears.',
-    '- Keep everything else that is essential: series, eyes, hair, skin, markings.',
-    '- Do not invent tags that are not in the input.',
-    '',
-    'Now here is the list:',
-    '{{list}}',
-  ].join('\n'),
-  replaceMode: 'first_full',
-  field: 'caption',
+  /** Legacy fields from the old macro design; ignored. Optional so old files load. */
+  replaceMode?: string
+  field?: string
 }
 
 export const DEFAULT_AI_EDITOR: AiEditorSettings = {

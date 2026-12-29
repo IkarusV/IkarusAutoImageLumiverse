@@ -1,5 +1,5 @@
 /**
- * AI Character Replacement Editor — ported from IkarusAutoImage §2815-3214.
+ * AI Character Replacement Editor â€” ported from IkarusAutoImage Â§2815-3214.
  *
  * This is a pure module: it turns a model's JSON reply into a *validated plan*
  * that the UI previews and only then applies.
@@ -8,7 +8,7 @@
  *  - only this character's **enabled local** replacements are ever visible
  *  - child rules are included only with Ultimate control
  *  - `create` is refused unless the user typed `--create` (or `--create *`)
- *  - `remove` is refused unless the user typed `--remove` — even in Ultimate mode,
+ *  - `remove` is refused unless the user typed `--remove` â€” even in Ultimate mode,
  *    because deletion is destructive
  *  - unknown targets become "ignored" notes, never fatal errors
  *  - children cannot have children; a rule with children cannot become a child
@@ -597,55 +597,37 @@ User request:
 ${request}`
 }
 
-// ---- macro presets ---------------------------------------------------------
+
+// ---- preset: a text block prepended to the request ---------------------------
 
 /**
- * A saved task prompt ("macro preset") for the AI editor.
+ * A saved preset for the AI editor. It is nothing more than a block of text
+ * that is placed in front of whatever the user typed in the request box —
+ * prompt-injection style. It does not replace the request, it is not a mode,
+ * and the request box is always the thing the user edits.
  *
- * `{{list}}` stands for every caption in the card's list, `{{card}}` for the
- * character name. The preset is the whole instruction: the editor sends it as
- * the user turn so the model always answers in the format the user wants, with
- * no roleplay context and no built-in JSON schema to fight against.
+ * `{{card}}` is replaced with the character name, `{{list}}` with the card's
+ * rules (one line per rule, read from the tags/caption/krea2 column).
  */
 export interface AiEditorPresetLike {
   id: string
   name: string
   prompt: string
-  /** Replacement mode forced onto every rule the plan touches. */
-  replaceMode?: string
-  /** Field the macro result lands in: caption | replacement | krea2 | all. */
-  field?: string
 }
 
-export const MACRO_FIELDS = ['caption', 'replacement', 'krea2', 'all'] as const
-
-/** Which column the list is read from when a macro has no explicit field. */
-export function macroSourceField(field: string | undefined): 'caption' | 'replacement' | 'krea2' {
-  if (field === 'replacement') return 'replacement'
-  if (field === 'krea2') return 'krea2'
-  return 'caption'
-}
-
-/**
- * The `{{list}}` block: one caption per character, the exact text the rule
- * currently holds. Falls back to the tags column when the caption is empty, so
- * a list that was never captioned still produces something to edit.
- */
-export function buildMacroList(
-  rules: ReplacementLike[],
-  field: string | undefined,
-): string {
-  const source = macroSourceField(field)
+/** Every rule's text for one column, one rule per line. Blank rules are skipped. */
+export function presetRuleLines(rules: ReplacementLike[], field: 'caption' | 'replacement' | 'krea2' = 'caption'): string {
   const lines: string[] = []
   for (const rule of rules ?? []) {
-    const text = String(rule?.[source] ?? '').trim() || String(rule?.replacement ?? '').trim()
+    const raw = field === 'replacement' ? rule.replacement : field === 'krea2' ? rule.krea2 : rule.caption
+    const text = String(raw ?? '').trim() || String(rule.replacement ?? '').trim() || String(rule.name ?? '').trim()
     if (text) lines.push(text)
   }
   return lines.join('\n')
 }
 
-/** Substitute `{{list}}`, `{{card}}` and `{{list:krea2}}` style tokens. */
-export function applyMacroPrompt(
+/** Fill the preset tokens: {{card}} and {{list}} (optionally {{list:tags|krea2}}). */
+export function applyPreset(
   template: string,
   values: { card: string; list: string; listReplacement?: string; listKrea2?: string },
 ): string {
@@ -659,110 +641,26 @@ export function applyMacroPrompt(
     .replace(/\{\{\s*card\s*\}\}/gi, values.card)
 }
 
-/** One parsed line of a macro reply: `name(tags...)`. */
-export interface MacroLine {
-  name: string
-  text: string
-}
-
 /**
- * Read free-form macro output: one `name(tags...)` per line, tolerating
- * bullets, numbering and code fences. Lines that are not in that shape (or
- * a truncated trailing line) are skipped.
+ * Build the user turn: the card name + rule list as plain information, then
+ * the preset's text (if one is chosen) directly in front of the typed request.
+ *
+ * `presetText` is already substituted; pass '' when no preset is in use.
  */
-export function parseMacroOutput(raw: string): MacroLine[] {
-  const out: MacroLine[] = []
-  const seen = new Set<string>()
-  const body = String(raw ?? '').replace(/```[a-z]*\s*/gi, '').replace(/```/g, '')
-  for (const rawLine of body.split(/\r?\n/)) {
-    const line = rawLine.trim().replace(/^(?:[-*\u2022]\s*|\d+[.)]\s+)/, '').trim()
-    if (!line) continue
-    const match = line.match(/^([^()\n]{1,80}?)\(([\s\S]*)\)\s*,?$/)
-    if (!match) continue
-    const name = match[1].replace(/^["'`]+|["'`]+$/g, '').trim()
-    const inner = match[2].trim()
-    if (!name || /[{}[\]]/.test(line)) continue
-    // An empty parenthesis is allowed: a rule with a bare name and no tags
-    // reformats to `name()`, which is still that rule's new caption.
-    const key = aiEditorKey(name)
-    if (!key || seen.has(key)) continue
-    seen.add(key)
-    out.push({ name, text: `${name}(${inner})` })
-  }
-  return out
+export function buildAiEditorTurn(
+  cardName: string,
+  visible: Array<Record<string, unknown>>,
+  request: string,
+  presetText = '',
+): string {
+  const list = visible.length ? JSON.stringify(visible, null, 2) : 'No character replacements exist yet.'
+  const overlay = String(presetText ?? '').trim()
+  const typed = String(request ?? '').trim()
+  return `Card: ${cardName}
+
+Current replacement list:
+${list}
+
+${overlay ? `${overlay}\n\n` : ''}User request:
+${typed}`
 }
-
-/**
- * Turn the macro output into a plan: for every parsed line, find the rule
- * whose name (or short tag) matches, and rewrite the chosen column with the
- * line. `replaceMode` and `shortTag` are set so the first occurrence of the
- * trigger gets the full text and later occurrences get the short name only
- * ("First full, rest dedupe").
- */
-export function buildAiEditorPlanFromMacro(
-  raw: string,
-  preset: AiEditorPresetLike,
-  rules: ReplacementLike[],
-): Plan {
-  const lines = parseMacroOutput(raw)
-  const byKey = new Map<string, ReplacementLike>()
-  /** The name a caption/raw line leads with: "tokisaki kurumi(...)" → "tokisaki kurumi". */
-  const leadingName = (text: string): string => {
-    const raw = String(text ?? '').trim()
-    const paren = raw.match(/^([^()\n|,]{2,80}?)\s*\(/)
-    if (paren) return paren[1].trim()
-    // A raw tag list starts with the character name as its first comma part.
-    const first = raw.split(',')[0]?.replace(/\(.*$/, '').trim() ?? ''
-    return first.length <= 60 ? first : ''
-  }
-  for (const rule of rules ?? []) {
-    const keys = [
-      rule.name, rule.shortTag, rule.trigger,
-      leadingName(rule.caption ?? ''), leadingName(rule.replacement ?? ''),
-      rule.caption, // a plain caption with no tags is sometimes written back as the name
-    ]
-      .map((value) => aiEditorKey(String(value ?? '').split(',')[0]))
-      .filter(Boolean)
-    for (const key of keys) if (!byKey.has(key)) byKey.set(key, rule)
-  }
-
-  const field = String(preset.field ?? 'caption').toLowerCase()
-  const replaceMode = String(preset.replaceMode ?? 'first_full') || 'first_full'
-  const plan: PlanItem[] = []
-  const ignored: string[] = []
-
-  for (const line of lines) {
-    const rule = byKey.get(aiEditorKey(line.name))
-    if (!rule) {
-      ignored.push(`"${line.name}" is not in the list`)
-      continue
-    }
-    const fields: AiFieldPatch = {}
-    if (field === 'all') {
-      fields.caption = line.text
-      fields.replacement = line.text
-      fields.krea2 = line.text
-    } else if (field === 'replacement') {
-      fields.replacement = line.text
-    } else if (field === 'krea2') {
-      fields.krea2 = line.text
-    } else {
-      fields.caption = line.text
-    }
-    // Prune no-op updates: the line already equals what the rule holds.
-    const changed = Object.entries(fields).some(([key, value]) => String(rule[key as keyof ReplacementLike] ?? '') !== value)
-    if (!changed) continue
-    // "First full, rest dedupe": the first woven occurrence takes the full
-    // text; every later one becomes the name alone.
-    fields.replaceMode = replaceMode
-    fields.shortTag = line.name
-    plan.push({ type: 'update', target: rule, fields })
-  }
-  return { plan, ignored }
-}
-
-/** The small system line that rides along with a macro preset. */
-export const MACRO_SYSTEM_PROMPT =
-  'You are a careful text editor for anime image-prompt captions. Follow the user\u2019s instructions exactly. ' +
-  'Reply with the results only — one entry per line in the requested format, no commentary, no Markdown fences.'
-

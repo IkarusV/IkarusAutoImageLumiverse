@@ -461,32 +461,6 @@ Place it wherever the image should appear in your response text.
 {SceneCharacterLibrary}
 
 </image_generation>`;
-var DEFAULT_AI_EDITOR_PRESET = {
-  id: "macro_default",
-  name: "Caption cleanup (character list)",
-  prompt: [
-    "You are given the list of captions of every character of the current card and a list of corrections to apply.",
-    "",
-    "Use a different format than the raw list: first the character name, then the rest in parentheses.",
-    "Example input:",
-    '"tokisaki kurumi, date a live, 1girl, lolita hairband, heterochromia, red eyes, yellow eyes, clock eyes, black hair, long hair, twintails, medium breasts, large breasts, cleavage, bare shoulders"',
-    "Example output:",
-    "tokisaki kurumi(date a live, heterochromia, red eyes, yellow eyes, clock eyes, black hair, long hair, twintails, medium breasts, large breasts,)",
-    "",
-    "Rules:",
-    "- Keep the character name first, then parentheses with the remaining tags, comma separated, ending with a comma before the closing parenthesis.",
-    "- Remove 1girl, cleavage, and any body-size/age wording that is not essential.",
-    "- Remove hats and clothing; keep small accessories such as hair pin, hair ribbon, bunny ears.",
-    "- Keep everything else that is essential: series, eyes, hair, skin, markings.",
-    "- Do not invent tags that are not in the input.",
-    "",
-    "Now here is the list:",
-    "{{list}}"
-  ].join(`
-`),
-  replaceMode: "first_full",
-  field: "caption"
-};
 var DEFAULT_DIRECT = {
   enabled: false,
   activePresetId: "",

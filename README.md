@@ -123,6 +123,7 @@ Click **AI replacement editor** next to **Global replacements manager** to have 
 - **Ultimate control** (on by default): allows the AI to edit trigger groups (`OR`, `AND`, `XOR`, `NOR`, `CHILD`), replace mode, short tag, priority, names, and parent/child links. A child is created by setting `"parent": "Erza"` on a rule. Disable it for plain text edits.
 - **Create / delete flags:** creations and deletions are ignored unless allowed in the request, e.g. `--create Erza` (also allows new children of Erza), `--create *`, `--remove Juvia`.
 - **Preview:** every change is shown as old/new before **Apply**. Invalid or disallowed operations are listed as ignored, and invalid JSON applies nothing.
+- **Request presets (overlay):** the request box is always yours to type in. A preset is just a block of text put *in front of* whatever you type (like a prompt injection). Pick one from the dropdown or leave "No preset". `{{card}}` = the character name, `{{list}}` = this card's rules. Edit them under **Edit presets** (Save / New / Delete).
 
 Example request:
 ```

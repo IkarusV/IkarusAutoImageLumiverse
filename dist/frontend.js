@@ -120,32 +120,6 @@ Place it wherever the image should appear in your response text.
 {SceneCharacterLibrary}
 
 </image_generation>`;
-var DEFAULT_AI_EDITOR_PRESET = {
-  id: "macro_default",
-  name: "Caption cleanup (character list)",
-  prompt: [
-    "You are given the list of captions of every character of the current card and a list of corrections to apply.",
-    "",
-    "Use a different format than the raw list: first the character name, then the rest in parentheses.",
-    "Example input:",
-    '"tokisaki kurumi, date a live, 1girl, lolita hairband, heterochromia, red eyes, yellow eyes, clock eyes, black hair, long hair, twintails, medium breasts, large breasts, cleavage, bare shoulders"',
-    "Example output:",
-    "tokisaki kurumi(date a live, heterochromia, red eyes, yellow eyes, clock eyes, black hair, long hair, twintails, medium breasts, large breasts,)",
-    "",
-    "Rules:",
-    "- Keep the character name first, then parentheses with the remaining tags, comma separated, ending with a comma before the closing parenthesis.",
-    "- Remove 1girl, cleavage, and any body-size/age wording that is not essential.",
-    "- Remove hats and clothing; keep small accessories such as hair pin, hair ribbon, bunny ears.",
-    "- Keep everything else that is essential: series, eyes, hair, skin, markings.",
-    "- Do not invent tags that are not in the input.",
-    "",
-    "Now here is the list:",
-    "{{list}}"
-  ].join(`
-`),
-  replaceMode: "first_full",
-  field: "caption"
-};
 var DEFAULT_AI_EDITOR = {
   connectionId: "",
   model: "",
@@ -2106,34 +2080,18 @@ Rules:
 - Use "create" only for rules the user wants added. Use "remove" only when the user explicitly asks.
 ${fieldRule}`;
 }
-function buildAiEditorUserPrompt(cardName, visible, request, searchBlock = "") {
-  return `Card: ${cardName}
-
-Current replacement list:
-${visible.length ? JSON.stringify(visible, null, 2) : "No character replacements exist yet."}${searchBlock}
-
-User request:
-${request}`;
-}
-function macroSourceField(field) {
-  if (field === "replacement")
-    return "replacement";
-  if (field === "krea2")
-    return "krea2";
-  return "caption";
-}
-function buildMacroList(rules, field) {
-  const source = macroSourceField(field);
+function presetRuleLines(rules, field = "caption") {
   const lines = [];
   for (const rule of rules ?? []) {
-    const text = String(rule?.[source] ?? "").trim() || String(rule?.replacement ?? "").trim();
+    const raw = field === "replacement" ? rule.replacement : field === "krea2" ? rule.krea2 : rule.caption;
+    const text = String(raw ?? "").trim() || String(rule.replacement ?? "").trim() || String(rule.name ?? "").trim();
     if (text)
       lines.push(text);
   }
   return lines.join(`
 `);
 }
-function applyMacroPrompt(template, values) {
+function applyPreset(template, values) {
   return String(template ?? "").replace(/\{\{\s*list\s*(?::\s*(caption|replacement|tags|krea2)\s*)?\}\}/gi, (_m, source) => {
     const key = String(source ?? "").toLowerCase();
     if (key === "replacement" || key === "tags")
@@ -2143,85 +2101,20 @@ function applyMacroPrompt(template, values) {
     return values.list;
   }).replace(/\{\{\s*card\s*\}\}/gi, values.card);
 }
-function parseMacroOutput(raw) {
-  const out = [];
-  const seen = new Set;
-  const body = String(raw ?? "").replace(/```[a-z]*\s*/gi, "").replace(/```/g, "");
-  for (const rawLine of body.split(/\r?\n/)) {
-    const line = rawLine.trim().replace(/^(?:[-*\u2022]\s*|\d+[.)]\s+)/, "").trim();
-    if (!line)
-      continue;
-    const match = line.match(/^([^()\n]{1,80}?)\(([\s\S]*)\)\s*,?$/);
-    if (!match)
-      continue;
-    const name = match[1].replace(/^["'`]+|["'`]+$/g, "").trim();
-    const inner = match[2].trim();
-    if (!name || /[{}[\]]/.test(line))
-      continue;
-    const key = aiEditorKey(name);
-    if (!key || seen.has(key))
-      continue;
-    seen.add(key);
-    out.push({ name, text: `${name}(${inner})` });
-  }
-  return out;
+function buildAiEditorTurn(cardName, visible, request, presetText = "") {
+  const list = visible.length ? JSON.stringify(visible, null, 2) : "No character replacements exist yet.";
+  const overlay = String(presetText ?? "").trim();
+  const typed = String(request ?? "").trim();
+  return `Card: ${cardName}
+
+Current replacement list:
+${list}
+
+${overlay ? `${overlay}
+
+` : ""}User request:
+${typed}`;
 }
-function buildAiEditorPlanFromMacro(raw, preset, rules) {
-  const lines = parseMacroOutput(raw);
-  const byKey = new Map;
-  const leadingName = (text) => {
-    const raw = String(text ?? "").trim();
-    const paren = raw.match(/^([^()\n|,]{2,80}?)\s*\(/);
-    if (paren)
-      return paren[1].trim();
-    const first = raw.split(",")[0]?.replace(/\(.*$/, "").trim() ?? "";
-    return first.length <= 60 ? first : "";
-  };
-  for (const rule of rules ?? []) {
-    const keys = [
-      rule.name,
-      rule.shortTag,
-      rule.trigger,
-      leadingName(rule.caption ?? ""),
-      leadingName(rule.replacement ?? ""),
-      rule.caption
-    ].map((value) => aiEditorKey(String(value ?? "").split(",")[0])).filter(Boolean);
-    for (const key of keys)
-      if (!byKey.has(key))
-        byKey.set(key, rule);
-  }
-  const field = String(preset.field ?? "caption").toLowerCase();
-  const replaceMode = String(preset.replaceMode ?? "first_full") || "first_full";
-  const plan = [];
-  const ignored = [];
-  for (const line of lines) {
-    const rule = byKey.get(aiEditorKey(line.name));
-    if (!rule) {
-      ignored.push(`"${line.name}" is not in the list`);
-      continue;
-    }
-    const fields = {};
-    if (field === "all") {
-      fields.caption = line.text;
-      fields.replacement = line.text;
-      fields.krea2 = line.text;
-    } else if (field === "replacement") {
-      fields.replacement = line.text;
-    } else if (field === "krea2") {
-      fields.krea2 = line.text;
-    } else {
-      fields.caption = line.text;
-    }
-    const changed = Object.entries(fields).some(([key, value]) => String(rule[key] ?? "") !== value);
-    if (!changed)
-      continue;
-    fields.replaceMode = replaceMode;
-    fields.shortTag = line.name;
-    plan.push({ type: "update", target: rule, fields });
-  }
-  return { plan, ignored };
-}
-var MACRO_SYSTEM_PROMPT = "You are a careful text editor for anime image-prompt captions. Follow the user’s instructions exactly. " + "Reply with the results only — one entry per line in the requested format, no commentary, no Markdown fences.";
 
 // src/manager-ui.ts
 var CSS = `
@@ -3257,169 +3150,122 @@ function createManager(deps) {
     controls.appendChild(ultimateLabel);
     root.appendChild(controls);
     const SAFETY_FLAGS_HINT = "Safety flags: --create Natsu, Gray allows creating those (--create * allows any). --remove Juvia allows removing that rule and its children. Without a flag, creations and removals are ignored.";
-    const sourceRow = el("div", "iam-row");
-    sourceRow.appendChild(el("span", "iam-hint", "Instruction:"));
-    const requestTab = button("My request", () => setUsePreset(false), "iam-btn");
-    const presetTab = button("Saved preset", () => setUsePreset(true), "iam-btn");
-    sourceRow.append(requestTab, presetTab);
-    root.appendChild(sourceRow);
     const requestWrap = el("div", "iam-card");
     const request = el("textarea", "iam-area");
     request.placeholder = "e.g. Create Erza's armour variants as children of Erza. --create Erza";
     const requestHint = el("div", "iam-hint", SAFETY_FLAGS_HINT);
     requestWrap.append(el("div", "iam-label", "Your request"), request, requestHint);
     root.appendChild(requestWrap);
-    const presetsBox = el("div", "iam-card");
-    presetsBox.appendChild(el("div", "iam-label", "Saved preset (macro)"));
-    const presetRow = el("div", "iam-row");
+    const presetsRow = el("div", "iam-row");
+    presetsRow.appendChild(el("span", "iam-hint", "Preset in front of the request:"));
     const presetSelect = el("select", "iam-select");
-    presetRow.appendChild(presetSelect);
-    presetsBox.appendChild(presetRow);
-    const presetEmpty = el("div", "iam-hint");
-    const presetEditor = el("div", "iam-card");
-    presetEditor.style.border = "none";
-    presetEditor.style.padding = "0";
-    presetEditor.style.background = "transparent";
+    presetsRow.appendChild(presetSelect);
+    const presetToggle = button("Edit presets", () => {}, "iam-btn");
+    presetsRow.appendChild(presetToggle);
+    root.appendChild(presetsRow);
+    const presetPreview = el("div", "iam-hint");
+    root.appendChild(presetPreview);
+    const presetEditorBox = el("div", "iam-card");
+    presetEditorBox.style.display = "none";
+    const presetName = el("input", "iam-input");
+    presetName.placeholder = "Preset name";
     const presetText = el("textarea", "iam-area");
-    presetText.style.minHeight = "120px";
-    presetEditor.appendChild(presetText);
-    const presetHint = el("div", "iam-hint", "{{list}} = every caption in this card’s list, {{card}} = the character name. The reply is read back as " + "name(tags…) lines. Replace mode and short tag set below make the first occurrence full and later ones the name only.");
-    presetEditor.appendChild(presetHint);
-    const presetFieldRow = el("div", "iam-row");
-    const presetFieldSelect = el("select", "iam-select");
-    for (const [value, label] of [
-      ["caption", "Writes the caption column"],
-      ["replacement", "Writes the tags column"],
-      ["krea2", "Writes the Krea 2 column"],
-      ["all", "Writes all three columns"]
-    ]) {
-      const opt = el("option");
-      opt.value = value;
-      opt.textContent = label;
-      presetFieldSelect.appendChild(opt);
-    }
-    const presetModeSelect = el("select", "iam-select");
-    for (const [value, label] of [
-      ["first_full", "First full, rest dedupe (name only)"],
-      ["first", "Replace first occurrence only"],
-      ["all", "Replace every occurrence"]
-    ]) {
-      const opt = el("option");
-      opt.value = value;
-      opt.textContent = label;
-      presetModeSelect.appendChild(opt);
-    }
-    presetFieldRow.append(presetFieldSelect, presetModeSelect);
-    presetEditor.appendChild(presetFieldRow);
+    presetText.style.minHeight = "110px";
+    presetText.placeholder = "Text placed in front of your request. {{card}} = the character name, {{list}} = this card's rules.";
     const presetButtons = el("div", "iam-row");
     presetButtons.appendChild(button("Save preset", () => saveActivePreset()));
     presetButtons.appendChild(button("New preset", () => createPreset()));
     presetButtons.appendChild(button("Delete preset", () => deleteActivePreset(), "iam-btn danger"));
-    presetEditor.appendChild(presetButtons);
-    presetsBox.append(presetEmpty, presetEditor);
-    root.appendChild(presetsBox);
-    let activePreset = null;
-    function rawPresetList() {
+    presetEditorBox.append(presetName, presetText, presetButtons);
+    root.appendChild(presetEditorBox);
+    let presetsOpen = false;
+    function presetList() {
       return Array.isArray(editor().presets) ? editor().presets : [];
     }
-    let usePresetNow = false;
-    function macroPreset() {
-      const list = rawPresetList();
-      const preset = list.find((p) => p.id === presetSelect.value) ?? list.find((p) => p.id === editor().activePresetId) ?? list[0] ?? null;
-      const viewPreset = usePresetNow === true;
-      const active = viewPreset && !!preset && String(preset.prompt ?? "").trim().length > 0;
-      return { list, preset, viewPreset, active };
-    }
-    function setUsePreset(on) {
-      const { list } = macroPreset();
-      usePresetNow = on === true;
-      deps.saveAiEditor({ usePreset: usePresetNow, activePresetId: usePresetNow ? presetSelect.value || list[0]?.id || "" : editor().activePresetId });
-      paintSource();
-    }
-    function paintSource() {
-      const { list, preset, viewPreset, active } = macroPreset();
-      for (const [tab, on] of [[requestTab, !viewPreset], [presetTab, viewPreset]]) {
-        tab.classList.toggle("primary", on);
-        tab.setAttribute("aria-pressed", on ? "true" : "false");
-      }
-      requestWrap.style.display = viewPreset ? "none" : "";
-      presetsBox.style.display = viewPreset ? "" : "none";
-      request.disabled = active;
-      requestHint.textContent = active ? "Using a saved preset as the instruction." : SAFETY_FLAGS_HINT;
-      if (viewPreset) {
-        presetEditor.style.display = "";
-        const empty = !preset || String(preset.prompt ?? "").trim().length === 0;
-        presetEmpty.style.display = empty ? "" : "none";
-        presetEmpty.textContent = empty ? list.length ? "This preset is empty — write its text and Save preset, or switch to “My request”." : "No saved preset yet. Click “New preset” to write one." : "";
-      }
+    function chosenPreset() {
+      const id = presetSelect.value;
+      if (!id)
+        return null;
+      return presetList().find((p) => p.id === id) ?? null;
     }
     function paintPresets() {
-      const list = rawPresetList();
+      const list = presetList();
+      const currentId = editor().activePresetId || "";
       presetSelect.textContent = "";
+      const none = el("option");
+      none.value = "";
+      none.textContent = "No preset";
+      presetSelect.appendChild(none);
       for (const preset of list) {
         const opt = el("option");
         opt.value = preset.id;
-        opt.textContent = `${preset.name || "(unnamed)"}${String(preset.prompt ?? "").trim() ? "" : " (empty)"}`;
+        opt.textContent = preset.name || "(unnamed)";
         presetSelect.appendChild(opt);
       }
-      activePreset = list.find((p) => p.id === editor().activePresetId) ?? list[0] ?? null;
-      if (activePreset) {
-        presetSelect.value = activePreset.id;
-        presetText.value = activePreset.prompt ?? "";
-        presetFieldSelect.value = activePreset.field || "caption";
-        presetModeSelect.value = activePreset.replaceMode || "first_full";
-      } else {
-        presetText.value = "";
-        presetFieldSelect.value = "caption";
-        presetModeSelect.value = "first_full";
+      presetSelect.value = list.some((p) => p.id === currentId) ? currentId : "";
+      const chosen = chosenPreset();
+      presetName.value = chosen?.name ?? "";
+      presetText.value = chosen?.prompt ?? "";
+      presetEditorBox.style.display = presetsOpen ? "" : "none";
+      presetToggle.textContent = presetsOpen ? "Hide presets" : "Edit presets";
+      paintPresetPreview();
+    }
+    function paintPresetPreview() {
+      const chosen = chosenPreset();
+      const body = String(chosen?.prompt ?? "").trim();
+      if (!chosen) {
+        presetPreview.textContent = "";
+        return;
       }
-      paintSource();
+      if (!body) {
+        presetPreview.textContent = "This preset is empty — nothing will be put in front of your request.";
+        return;
+      }
+      const oneLine = body.replace(/\s+/g, " ").trim();
+      presetPreview.textContent = `“${chosen.name}” will be put in front of your request: ${oneLine.slice(0, 120)}${oneLine.length > 120 ? "…" : ""}`;
     }
     function saveActivePreset() {
-      const list = rawPresetList();
-      const current = list.find((p) => p.id === presetSelect.value) ?? list[0] ?? null;
+      const current = chosenPreset();
       if (!current)
         return;
       const updated = {
         ...current,
-        prompt: presetText.value,
-        field: presetFieldSelect.value,
-        replaceMode: presetModeSelect.value
+        name: presetName.value.trim() || current.name,
+        prompt: presetText.value
       };
-      const next = list.map((p) => p.id === current.id ? updated : p);
+      const next = presetList().map((p) => p.id === current.id ? updated : p);
       deps.saveAiEditor({ presets: next, activePresetId: current.id });
       deps.toast("success", `Saved preset “${updated.name}”.`);
       paintPresets();
     }
     function createPreset() {
-      const list = rawPresetList();
+      const list = presetList();
       const id = deps.newId();
       const preset = {
         id,
-        name: `Preset ${list.length + 1}`,
-        prompt: "",
-        field: "caption",
-        replaceMode: "first_full"
+        name: presetName.value.trim() || `Preset ${list.length + 1}`,
+        prompt: presetText.value
       };
       deps.saveAiEditor({ presets: [...list, preset], activePresetId: id });
       paintPresets();
       presetText.focus();
     }
     function deleteActivePreset() {
-      const list = rawPresetList();
-      const current = list.find((p) => p.id === presetSelect.value);
+      const current = chosenPreset();
       if (!current)
         return;
-      const next = list.filter((p) => p.id !== current.id);
-      deps.saveAiEditor({ presets: next, activePresetId: next[0]?.id ?? "", usePreset: next.length ? usePresetNow : false });
+      const next = presetList().filter((p) => p.id !== current.id);
+      deps.saveAiEditor({ presets: next, activePresetId: "" });
       paintPresets();
     }
     presetSelect.addEventListener("change", () => {
       deps.saveAiEditor({ activePresetId: presetSelect.value });
       paintPresets();
     });
-    presetFieldSelect.addEventListener("change", () => saveActivePreset());
-    presetModeSelect.addEventListener("change", () => saveActivePreset());
+    presetToggle.addEventListener("click", () => {
+      presetsOpen = !presetsOpen;
+      paintPresets();
+    });
     paintPresets();
     const unregisterEditorPainters = registerPainter(() => {
       paintConnections();
@@ -3447,14 +3293,18 @@ function createManager(deps) {
       return aiEditorCharacterRules(deps.getReplacements(), charId, ultimate);
     }
     async function run() {
-      const { preset: chosen, active: macro } = macroPreset();
-      const text = request.value.trim();
-      const preset = macro ? chosen : null;
-      if (!preset && !text) {
-        if (usePresetNow)
-          deps.toast("warning", "This saved preset is empty — write it, or type a request");
-        else
-          deps.toast("warning", "Describe what the AI should change");
+      const typed = request.value.trim();
+      const chosen = chosenPreset();
+      const rules = currentRules();
+      const presetBody = chosen ? String(chosen.prompt ?? "") : "";
+      const overlay = presetBody.trim() ? applyPreset(presetBody, {
+        card: charName,
+        list: presetRuleLines(rules, "caption"),
+        listReplacement: presetRuleLines(rules, "replacement"),
+        listKrea2: presetRuleLines(rules, "krea2")
+      }) : "";
+      if (!typed && !overlay.trim()) {
+        deps.toast("warning", "Describe what the AI should change");
         return;
       }
       ask.disabled = true;
@@ -3462,43 +3312,18 @@ function createManager(deps) {
       status.className = "iam-hint";
       status.textContent = "Waiting for AI…";
       try {
-        const rules = currentRules();
-        let raw = "";
-        let result;
-        if (preset) {
-          const field = preset.field || "caption";
-          const listText = buildMacroList(rules, field);
-          const userText = applyMacroPrompt(preset.prompt, {
-            card: charName,
-            list: listText,
-            listReplacement: buildMacroList(rules, "replacement"),
-            listKrea2: buildMacroList(rules, "krea2")
-          });
-          const reply = await deps.askModel([
-            { role: "system", content: MACRO_SYSTEM_PROMPT },
-            { role: "user", content: userText }
-          ]);
-          raw = reply.text;
-          const turnsNote = reply.turns.length > 1 ? ` (${reply.turns.length} turns)` : "";
-          result = buildAiEditorPlanFromMacro(raw, preset, rules);
-          pending = result.plan;
-          renderPreview(result.plan, result.ignored);
-          apply.disabled = result.plan.length === 0;
-          const preview = String(raw ?? "").replace(/\s+/g, " ").trim().slice(0, 180);
-          status.textContent = result.plan.length ? `${result.plan.length} change(s) ready${turnsNote} — review, then apply.` : preview ? `No applicable changes${turnsNote}. Reply began: "${preview}"` : `No applicable changes${turnsNote}. The model returned an empty reply.`;
-          return;
-        }
         const byId = new Map(rules.map((rule) => [rule.id, rule]));
         const visible = rules.map((rule) => aiEditorVisibleRule(rule, mode, ultimate, byId));
         const system = aiEditorSystemPrompt(mode, ultimate);
-        const user = buildAiEditorUserPrompt(charName, visible, text);
+        const user = buildAiEditorTurn(charName, visible, typed, overlay);
         const reply = await deps.askModel([
           { role: "system", content: system },
           { role: "user", content: user }
         ]);
-        raw = reply.text;
-        const flags = parseAiEditorFlags(text);
-        result = buildAiEditorPlan(raw, mode, flags, rules, ultimate);
+        const raw = reply.text;
+        const flags = parseAiEditorFlags(`${overlay}
+${typed}`);
+        const result = buildAiEditorPlan(raw, mode, flags, rules, ultimate);
         const turnsNote = reply.turns.length > 1 ? ` (${reply.turns.length} turns)` : "";
         pending = result.plan;
         renderPreview(result.plan, result.ignored);
