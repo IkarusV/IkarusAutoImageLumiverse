@@ -153,7 +153,7 @@ const BASE = {
   check('the engine context carries the global prefix', /globalPrefix: global\.positive/.test(backend))
   check(
     'the negative base is preset head, then global, then the negative prompt',
-    /function negativeBase\(\)[\s\S]{0,420}?joinPrefixStack\(\[preset\?\.negativeHead, global\.negative, settings\.negativePrompt\]\)/.test(backend),
+    /function negativeBase\(cfg = settings, extra = ''\)[\s\S]{0,420}?joinPrefixStack\(\[preset\?\.negativeHead, global\.negative, cfg\.negativePrompt, extra\]\)/.test(backend),
   )
   check('generateOne starts from that base', /negative = negativeBase\(\)/.test(backend))
   check('the prompt tester previews the prefix', /globalPrefix: activePrefixes\(s\(\)\.prefixes\)\.positive/.test(frontend))

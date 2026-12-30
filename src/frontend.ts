@@ -5081,6 +5081,10 @@ export function setup(ctx: SpindleFrontendContext): () => void {
    * filled without any click. MESSAGE_SENT is the only reliable completion
    * signal the host exposes for extensions.
    */
+  const offImageService = ctx.events.on('ikarus_image_v1', (id) => {
+    if (typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id))
+      ctx.sendToBackend({ type: 'image_service_start', id })
+  })
   const offAutoSeparate = ctx.events.on('MESSAGE_SENT', (payload) => {
     if (!s().separate.enabled) return
     if (s().generationMode !== 'separate') return
@@ -5146,6 +5150,7 @@ export function setup(ctx: SpindleFrontendContext): () => void {
   return () => {
     offMessageButtons()
     offAutoSeparate()
+    offImageService()
     chatWatchCleanup?.()
     offBackend()
     offChatSwitch()

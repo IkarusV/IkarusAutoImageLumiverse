@@ -1,4 +1,70 @@
 // @bun
+// src/image-service.ts
+var policy = { requires: ["image_gen", "chats"] };
+function imageService(api, generate) {
+  const tickets = new Map;
+  function announce(uid) {
+    if (!api.rpcPool?.handle || !api.permissions.has("image_gen") || !api.permissions.has("chats"))
+      return;
+    api.rpcPool.sync("image.v1", { version: 1, bytes: true, name: "Ikarus Auto Image" }, policy);
+    api.rpcPool.handle("image.v1.ticket", async ({ requesterExtensionId }) => {
+      const id = await api.uuid.v4();
+      tickets.set(id, { uid, caller: requesterExtensionId });
+      setTimeout(() => tickets.delete(id), 30000);
+      return id;
+    }, policy);
+  }
+  async function start(uid, id) {
+    const ticket = tickets.get(id);
+    if (!ticket || ticket.uid !== uid)
+      return;
+    tickets.delete(id);
+    const channel = "image.v1.result." + id;
+    let result = { state: "running" };
+    const parts = [];
+    api.rpcPool.handle(channel, ({ requesterExtensionId }) => {
+      if (requesterExtensionId !== ticket.caller)
+        throw Error("Wrong image job owner");
+      return result;
+    }, policy);
+    try {
+      const job = await api.rpcPool.read(ticket.caller + ".image.v1.request." + id);
+      if (!job || typeof job.chatId !== "string" || !job.chatId || typeof job.prompt !== "string" || !job.prompt.trim() || job.negativePrompt !== undefined && typeof job.negativePrompt !== "string")
+        throw Error("Invalid image request");
+      const imageId = await generate(uid, job);
+      if (!imageId)
+        throw Error("No image ID");
+      if (job.bytes === true) {
+        const bytes = await api.images.readBinary(imageId, uid);
+        for (let i = 0;i < bytes.length; i += 196608) {
+          const part = channel + ".part" + parts.length;
+          const encoded = Buffer.from(bytes.subarray(i, i + 196608)).toString("base64");
+          api.rpcPool.handle(part, ({ requesterExtensionId }) => {
+            if (requesterExtensionId !== ticket.caller)
+              throw Error("Wrong image job owner");
+            return encoded;
+          }, policy);
+          parts.push(part);
+        }
+      }
+      result = { state: "done", imageId, parts: parts.length };
+    } catch (e) {
+      api.log.warn("Image service: " + String(e));
+      result = {
+        state: "error",
+        error: "Auto Image failed. Check its selected connection or Direct preset and extension log."
+      };
+    } finally {
+      setTimeout(() => {
+        for (const part of parts)
+          api.rpcPool.unregister(part);
+        api.rpcPool.unregister(channel);
+      }, 60000);
+    }
+  }
+  return { announce, start };
+}
+
 // src/scenes.ts
 var DEFAULT_REGEX_SOURCE = '\\[pic[^\\]]*?prompt="([^"]*)"[^\\]]*?\\]';
 var FALLBACK_PIC_REGEX = /[\[<]pic\b[^>\]]*?prompt="([^"]*)"[^>\]]*?[\]>]/gi;
@@ -2468,17 +2534,17 @@ function toast(tone, text, userId) {
     log(`toast skipped: ${String(err?.message ?? err)}`);
   }
 }
-function engineContext(chatId, characterId) {
+function engineContext(chatId, characterId, cfg = settings) {
   const key = characterKey(characterId);
-  const global = activePrefixes(settings.prefixes);
+  const global = activePrefixes(cfg.prefixes);
   return {
     charId: key,
-    settings,
-    replacements: settings.replacements ?? [],
-    filters: settings.filters ?? [],
-    charPrefix: charPrefixFor(characterId),
+    settings: cfg,
+    replacements: cfg.replacements ?? [],
+    filters: cfg.filters ?? [],
+    charPrefix: String(perCardLookup(cfg.charPrefixes, characterId) ?? ""),
     globalPrefix: global.positive,
-    presetPrefix: activeDirectPreset()?.positiveHead ?? ""
+    presetPrefix: activeDirectPreset(cfg)?.positiveHead ?? ""
   };
 }
 function characterKey(characterId) {
@@ -2503,9 +2569,6 @@ function perCardLookup(map, characterId, avatar) {
       return value;
   }
   return;
-}
-function charPrefixFor(characterId, avatar) {
-  return String(perCardLookup(settings.charPrefixes, characterId, avatar) ?? "");
 }
 function charPromptFor(characterId, avatar) {
   const key = characterKey(characterId);
@@ -3064,8 +3127,8 @@ function imageUrlFromId(imageId, imageUrl, mediaUrl) {
   const id = typeof imageId === "string" ? imageId.trim() : "";
   return id ? `/api/v1/image-gen/results/${encodeURIComponent(id)}` : null;
 }
-async function generateOneUnlocked(prompt, chat, userId, negative = negativeBase(), persist) {
-  const direct = settings.direct;
+async function generateOneUnlocked(prompt, chat, userId, negative = negativeBase(), persist, cfg = settings) {
+  const direct = cfg.direct;
   const preset = direct?.enabled ? (direct.presets ?? []).find((item) => item.id === direct.activePresetId) : undefined;
   if (direct?.enabled && !preset) {
     throw new Error("Direct generation is on but no preset is selected");
@@ -3075,9 +3138,9 @@ async function generateOneUnlocked(prompt, chat, userId, negative = negativeBase
       preset,
       prompt,
       negativePrompt: negative,
-      width: settings.direct?.width,
-      height: settings.direct?.height,
-      rotation: settings.direct?.masterRotation
+      width: direct.width,
+      height: direct.height,
+      rotation: direct.masterRotation
     });
     const filename = `ikarus_${Date.now()}.${result.mimeType === "image/jpeg" ? "jpg" : "png"}`;
     const uploaded = await uploadImageWithRetry(`data:${result.mimeType};base64,${result.base64}`, filename, chat, userId);
@@ -3087,10 +3150,14 @@ async function generateOneUnlocked(prompt, chat, userId, negative = negativeBase
   const imageGen = spindle.imageGen;
   if (!imageGen?.generate)
     throw new Error("image generation is unavailable on this host");
+  const upstream = cfg.imageConnectionId ? await imageGen.getConnection(cfg.imageConnectionId, userId) : (await imageGen.listConnections(userId)).find((c) => c.is_default);
+  if (upstream?.provider === "custom_openai" && upstream.api_url && new URL(upstream.api_url).port === "5252")
+    throw Error("Choose a real image connection in Auto Image. Ikarus Relay cannot be its own upstream.");
   const result = await imageGen.generate({
     prompt,
-    connection_id: settings.imageConnectionId || undefined,
-    model: settings.imageModel || undefined,
+    negativePrompt: negative,
+    connection_id: cfg.imageConnectionId || undefined,
+    model: cfg.imageModel || undefined,
     includeDataUrl: false,
     owner_character_id: chat.character_id,
     owner_chat_id: chat.id,
@@ -3132,16 +3199,16 @@ function pickPromptPair(matchPrompt, ctx) {
   const out = processPrompt(matchPrompt, negativeBase(), ctx);
   return { prompt: out.prompt, negative: out.negative };
 }
-function negativeBase() {
-  const global = activePrefixes(settings.prefixes);
-  const preset = activeDirectPreset();
-  return joinPrefixStack([preset?.negativeHead, global.negative, settings.negativePrompt]);
+function negativeBase(cfg = settings, extra = "") {
+  const global = activePrefixes(cfg.prefixes);
+  const preset = activeDirectPreset(cfg);
+  return joinPrefixStack([preset?.negativeHead, global.negative, cfg.negativePrompt, extra]);
 }
-function activeDirectPreset() {
-  const presets = settings.direct?.presets ?? [];
+function activeDirectPreset(cfg = settings) {
+  const presets = cfg.direct?.presets ?? [];
   if (!presets.length)
     return null;
-  const wanted = settings.direct?.activePresetId;
+  const wanted = cfg.direct?.activePresetId;
   return presets.find((entry) => entry.id === wanted) ?? presets[0] ?? null;
 }
 async function processMessage(chatId, messageId, persist, userId) {
@@ -3844,13 +3911,36 @@ async function generatePlanned(chatId, chat, prompts, userId, progress, shouldSt
   }
   return generated;
 }
+var service = imageService(spindle, (uid, job) => withImageGenerationLock(async () => {
+  const chat = await getChat(job.chatId, uid);
+  if (!chat)
+    throw Error("Image chat unavailable");
+  const stored = await spindle.userStorage.getJson(SETTINGS_FILE, { userId: uid, fallback: {} });
+  const cfg = deepMerge(clone(DEFAULT_SETTINGS), stored);
+  cfg.prefixes = ensurePrefixSettings(cfg.prefixes);
+  const pair = processPrompt(job.prompt, negativeBase(cfg, job.negativePrompt), engineContext(chat.id, chat.character_id, cfg));
+  if (!pair.prompt.trim())
+    throw Error("Empty image prompt after processing");
+  const output = await generateOneUnlocked(pair.prompt, chat, uid, pair.negative, undefined, cfg);
+  if (!output?.imageId)
+    throw Error("Image was not stored");
+  return output.imageId;
+}));
 spindle.onFrontendMessage(async (raw, userId) => {
+  if (userId && raw?.type === "image_service_start") {
+    await service.start(userId, raw.id).catch((e) => spindle.log.warn(String(e)));
+    return;
+  }
   const payload = raw;
   lastUserId = userId;
   const type = String(payload?.type ?? "");
   try {
     await ensureSettingsFor(userId);
     if (type === "hello") {
+      try {
+        if (userId)
+          service.announce(userId);
+      } catch {}
       const chatId = payload.chatId ?? null;
       if (chatId)
         lastChatId = chatId;

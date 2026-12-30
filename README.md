@@ -24,7 +24,7 @@ It can also be used as a plain inline auto image generator: it detects `[pic pro
 - **Prompt Injection Positions** - System, User, AI, Append to User Message, or Macro Mode
 - **Macro Mode** - use `{{ikarus_image_prompt}}` anywhere in your own prompt preset
 - **Auto-Fix Pic Format** - fixes malformed `pic prompt="..."` formats before extraction
-- **Optional `/sd` Filtering** - can also filter native `/sd` and `/imagine` prompts
+- [Optional image service for extension developers](.agent/image-service.md)
   <img width="1000" height="343" alt="image" src="https://github.com/user-attachments/assets/27e356fb-0ea9-48e8-843b-2e88fb2c1b4d" />
 
 - **Character Prompts** - per-character prompt slots (5 per card) plus an appended prefix

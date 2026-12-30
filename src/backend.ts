@@ -1,4 +1,5 @@
 declare const spindle: import('lumiverse-spindle-types').SpindleAPI
+import { imageService } from './image-service'
 
 import {
   DEFAULT_SETTINGS, type Settings, type BackendState, type FrontendToBackend, type BackendToFrontend,
@@ -341,19 +342,19 @@ function toast(tone: 'success' | 'info' | 'warning' | 'error', text: string, use
 
 // ---------------------------------------------------------------- engine ----
 
-function engineContext(chatId: string | null, characterId: string | null): EngineContext {
+function engineContext(chatId: string | null, characterId: string | null, cfg = settings): EngineContext {
   const key = characterKey(characterId)
-  const global = activePrefixes(settings.prefixes)
+  const global = activePrefixes(cfg.prefixes)
   return {
     charId: key,
-    settings,
-    replacements: settings.replacements ?? [],
-    filters: settings.filters ?? [],
-    charPrefix: charPrefixFor(characterId),
+    settings: cfg,
+    replacements: cfg.replacements ?? [],
+    filters: cfg.filters ?? [],
+    charPrefix: String(perCardLookup(cfg.charPrefixes, characterId) ?? ''),
     // Preset first, then global, then character � the engine joins them in that
     // order. Never merged here: an empty level must add nothing at all.
     globalPrefix: global.positive,
-    presetPrefix: activeDirectPreset()?.positiveHead ?? '',
+    presetPrefix: activeDirectPreset(cfg)?.positiveHead ?? '',
   }
 }
 
@@ -1236,11 +1237,12 @@ async function generateOneUnlocked(
   /** The negative AFTER the pipeline ran, so filters and cleaners apply to it. */
   negative = negativeBase(),
   persist?: GeneratePersistence,
+  cfg: Settings = settings,
 ): Promise<GenerateOutcome | null> {
   // Direct path: bypass the host entirely. See direct.ts for why — A1111/Forge
   // ignores the request-body model field, so the host pipeline can never switch
   // checkpoints and silently reuses whatever the user last loaded.
-  const direct = settings.direct
+  const direct = cfg.direct
   const preset = direct?.enabled
     ? (direct.presets ?? []).find((item) => item.id === direct.activePresetId)
     : undefined
@@ -1256,9 +1258,9 @@ async function generateOneUnlocked(
       negativePrompt: negative,
       // Resolution and rotation are global on purpose: one setting for every
       // preset instead of editing and re-saving a preset to change size.
-      width: settings.direct?.width,
-      height: settings.direct?.height,
-      rotation: settings.direct?.masterRotation,
+      width: direct.width,
+      height: direct.height,
+      rotation: direct.masterRotation,
     })
     // Persist through the host so the image still belongs to this chat: gallery,
     // viewer and ownership all key off the images table.
@@ -1276,11 +1278,17 @@ async function generateOneUnlocked(
 
   const imageGen = spindle.imageGen
   if (!imageGen?.generate) throw new Error('image generation is unavailable on this host')
+  const upstream = cfg.imageConnectionId
+    ? await imageGen.getConnection(cfg.imageConnectionId, userId)
+    : (await imageGen.listConnections(userId)).find(c => c.is_default)
+  if (upstream?.provider === 'custom_openai' && upstream.api_url && new URL(upstream.api_url).port === '5252')
+    throw Error('Choose a real image connection in Auto Image. Ikarus Relay cannot be its own upstream.')
 
   const result = await imageGen.generate({
     prompt,
-    connection_id: settings.imageConnectionId || undefined,
-    model: settings.imageModel || undefined,
+    negativePrompt: negative,
+    connection_id: cfg.imageConnectionId || undefined,
+    model: cfg.imageModel || undefined,
     // Keep the worker RPC compact. A 1024px PNG data URL can exceed Lumiverse's
     // provider-result transport limit; the host must persist it and return only
     // imageId/imageUrl to this extension.
@@ -1358,17 +1366,17 @@ function pickPromptPair(matchPrompt: string, ctx: EngineContext): { prompt: stri
  * The preset's own trailing-append `negative` is still added later, inside
  * `generateOne`, because it belongs to the request rather than to the prompt.
  */
-function negativeBase(): string {
-  const global = activePrefixes(settings.prefixes)
-  const preset = activeDirectPreset()
-  return joinPrefixStack([preset?.negativeHead, global.negative, settings.negativePrompt])
+function negativeBase(cfg = settings, extra = ''): string {
+  const global = activePrefixes(cfg.prefixes)
+  const preset = activeDirectPreset(cfg)
+  return joinPrefixStack([preset?.negativeHead, global.negative, cfg.negativePrompt, extra])
 }
 
 /** The direct preset the next generation will use, for its prefix and suffix. */
-function activeDirectPreset(): DirectPreset | null {
-  const presets = settings.direct?.presets ?? []
+function activeDirectPreset(cfg = settings): DirectPreset | null {
+  const presets = cfg.direct?.presets ?? []
   if (!presets.length) return null
-  const wanted = settings.direct?.activePresetId
+  const wanted = cfg.direct?.activePresetId
   return presets.find((entry) => entry.id === wanted) ?? presets[0] ?? null
 }
 
@@ -2457,7 +2465,25 @@ async function generatePlanned(
   return generated
 }
 
+// A service call may run while another account has the settings drawer open.
+const service = imageService(spindle, (uid, job) => withImageGenerationLock(async () => {
+  const chat = await getChat(job.chatId, uid)
+  if (!chat) throw Error('Image chat unavailable')
+  const stored = await spindle.userStorage.getJson<Partial<Settings>>(SETTINGS_FILE, { userId: uid, fallback: {} })
+  const cfg = deepMerge(clone(DEFAULT_SETTINGS), stored)
+  cfg.prefixes = ensurePrefixSettings(cfg.prefixes)
+  const pair = processPrompt(job.prompt, negativeBase(cfg, job.negativePrompt), engineContext(chat.id, chat.character_id, cfg))
+  if (!pair.prompt.trim()) throw Error('Empty image prompt after processing')
+  const output = await generateOneUnlocked(pair.prompt, chat, uid, pair.negative, undefined, cfg)
+  if (!output?.imageId) throw Error('Image was not stored')
+  return output.imageId
+}))
+
 spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
+  if (userId && (raw as any)?.type === 'image_service_start') {
+    await service.start(userId, (raw as any).id).catch(e => spindle.log.warn(String(e)))
+    return
+  }
   const payload = raw as FrontendToBackend & Record<string, unknown>
   lastUserId = userId
   const type = String(payload?.type ?? '')
@@ -2468,6 +2494,7 @@ spindle.onFrontendMessage(async (raw: unknown, userId: string) => {
   await ensureSettingsFor(userId)
 
   if (type === 'hello') {
+    try { if (userId) service.announce(userId) } catch { /* Older hosts lack account-scoped RPC. */ }
     const chatId = (payload as { chatId?: string | null }).chatId ?? null
     if (chatId) lastChatId = chatId
     rememberUser(chatId, userId)
