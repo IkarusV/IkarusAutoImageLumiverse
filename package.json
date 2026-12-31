@@ -7,7 +7,8 @@
   "scripts": {
     "build:backend": "bun build src/backend.ts --outfile dist/backend.js --target bun",
     "build:frontend": "bun build src/frontend.ts --outfile dist/frontend.js --target browser",
-    "build": "bun run build:backend && bun run build:frontend",
+    "build:runner": "bun build src/forge-native-runner.ts --outfile dist/forge-native-runner.js --target bun",
+    "build": "bun run build:backend && bun run build:frontend && bun run build:runner",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "verify": "bun run verify.ts"

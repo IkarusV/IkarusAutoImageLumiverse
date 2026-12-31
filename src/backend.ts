@@ -1261,6 +1261,7 @@ async function generateOneUnlocked(
       width: direct.width,
       height: direct.height,
       rotation: direct.masterRotation,
+      userId,
     })
     // Persist through the host so the image still belongs to this chat: gallery,
     // viewer and ownership all key off the images table.

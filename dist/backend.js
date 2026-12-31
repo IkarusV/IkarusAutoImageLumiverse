@@ -1894,7 +1894,6 @@ async function generateComfy(input) {
 }
 
 // src/direct.ts
-var MODEL_KEYS = ["sd_model_checkpoint", "sd_vae", "forge_additional_modules", "forge_preset"];
 var locks = new Map;
 function withBackendLock(url, task) {
   const key = String(url || "").replace(/\/+$/, "").toLowerCase();
@@ -1971,39 +1970,87 @@ function optionsPatch(preset) {
   }
   return patch;
 }
-async function snapshotOptions(preset) {
-  const options = await readJson(apiPath(preset, "/options"), "Reading options");
-  const snapshot = {};
-  for (const key of MODEL_KEYS) {
-    if (key in options)
-      snapshot[key] = options[key];
+async function generateForgeNative(preset, body, patch, inputUserId) {
+  const native = spindle.nativeRunners;
+  if (!native || typeof native.start !== "function") {
+    throw new Error("Forge Native transport is unavailable on this Lumiverse host");
   }
-  return snapshot;
-}
-async function postOptions(preset, patch) {
-  if (Object.keys(patch).length === 0)
-    return;
-  await request(apiPath(preset, "/options"), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(patch)
-  });
-}
-async function waitForModel(preset, wanted, timeoutMs = 180000) {
-  if (!wanted.trim())
-    return;
-  const started = Date.now();
-  let last = "";
-  while (Date.now() - started < timeoutMs) {
-    const options = await readJson(apiPath(preset, "/options"), "Reading options");
-    last = String(options.sd_model_checkpoint ?? "");
-    if (last === wanted)
+  let runner;
+  try {
+    runner = await native.start({ runnerId: "forge", userId: inputUserId });
+    const started = await runner.call({
+      op: "start",
+      baseUrl: baseUrl(preset),
+      body,
+      patch,
+      wanted: preset.model.trim(),
+      modelTimeoutMs: 180000
+    });
+    if (!started?.jobId)
+      throw new Error("Forge Native transport did not return a job id");
+    const deadline = Date.now() + 300000;
+    let lastState = "running";
+    const parts = [];
+    let received = 0;
+    let total = -1;
+    let applied = {};
+    let complete = false;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const status = await runner.call({ op: "status", jobId: started.jobId });
+      lastState = String(status?.state ?? "running");
+      if (lastState === "error")
+        throw new Error(status.error ?? "Forge generation failed");
+      if (status?.applied && typeof status.applied === "object") {
+        applied = { ...status.applied };
+      }
+      const chunk = status?.chunk;
+      if (chunk && typeof chunk.data === "string") {
+        if (chunk.index !== received) {
+          throw new Error(`Forge Native transport chunk order mismatch (expected ${received}, got ${chunk.index})`);
+        }
+        if (total < 0)
+          total = chunk.total;
+        else if (total !== chunk.total) {
+          throw new Error("Forge Native transport changed the image length mid-transfer");
+        }
+        parts.push(chunk.data);
+        received += chunk.data.length;
+        if (chunk.done) {
+          complete = true;
+          break;
+        }
+        continue;
+      }
+      if (lastState === "done") {
+        const whole = status.result?.base64;
+        if (whole) {
+          parts.push(whole);
+          received += whole.length;
+        }
+        applied = { ...status.result?.applied ?? {} };
+        complete = true;
+        break;
+      }
+    }
+    if (!complete)
+      throw new Error(`Forge generation timed out after 300s (last state: ${lastState})`);
+    const base64 = parts.join("");
+    if (!base64)
+      throw new Error("Forge Native transport returned no image");
+    if (total >= 0 && base64.length !== total) {
+      throw new Error(`Forge Native transport image was truncated (${base64.length} of ${total} characters)`);
+    }
+    return {
+      base64,
+      mimeType: mimeFromBase64(base64),
+      applied: { ...patch, ...applied }
+    };
+  } finally {
+    await runner?.stop().catch(() => {
       return;
-    if (last && (last.includes(wanted) || wanted.includes(last)))
-      return;
-    await new Promise((resolve) => setTimeout(resolve, 750));
+    });
   }
-  throw new Error(`Model did not load within ${Math.round(timeoutMs / 1000)}s: asked for "${wanted}", server reports "${last}". ` + "Open the Forge UI and check the model name matches exactly.");
 }
 function mimeFromBase64(base64) {
   if (base64.startsWith("/9j/"))
@@ -2088,45 +2135,12 @@ async function generateDirect(input) {
         applied: { sd_model_checkpoint: preset.model.trim(), width: body.width, height: body.height, steps: body.steps, cfg: body.cfg_scale }
       };
     }
-    let snapshot = null;
-    const wanted = preset.model.trim();
-    try {
-      snapshot = await snapshotOptions(preset);
-      const patch = optionsPatch(preset);
-      const changingModel = Boolean(wanted) && String(snapshot.sd_model_checkpoint ?? "") !== wanted;
-      if (changingModel) {
-        await postOptions(preset, patch);
-        await waitForModel(preset, wanted);
-      } else {
-        const needs = patch.sd_vae && patch.sd_vae !== snapshot.sd_vae || patch.forge_preset && patch.forge_preset !== snapshot.forge_preset || patch.forge_additional_modules && JSON.stringify(patch.forge_additional_modules) !== JSON.stringify(snapshot.forge_additional_modules);
-        if (needs)
-          await postOptions(preset, patch);
-      }
-      const payload = await readJson(apiPath(preset, "/txt2img"), "Generation", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body)
-      });
-      const base64 = Array.isArray(payload?.images) ? payload.images[0] : undefined;
-      if (!base64 || typeof base64 !== "string") {
-        throw new Error(`Backend returned no image: ${JSON.stringify(payload).slice(0, 240)}`);
-      }
-      return {
-        base64,
-        mimeType: mimeFromBase64(base64),
-        applied: { ...patch, width: body.width, height: body.height, steps: body.steps, cfg: body.cfg_scale }
-      };
-    } finally {
-      if (snapshot && preset.model.trim()) {
-        const current = await snapshotOptions(preset).catch(() => null);
-        const drifted = current ? MODEL_KEYS.some((key) => JSON.stringify(current[key]) !== JSON.stringify(snapshot[key])) : false;
-        if (drifted) {
-          await postOptions(preset, snapshot).catch((err) => {
-            throw new Error(`Restoring the previous model failed: ${err?.message ?? err}`);
-          });
-        }
-      }
-    }
+    const patch = optionsPatch(preset);
+    const result = await generateForgeNative(preset, body, patch, input.userId);
+    return {
+      ...result,
+      applied: { ...result.applied, width: body.width, height: body.height, steps: body.steps, cfg: body.cfg_scale }
+    };
   });
 }
 function checkpointValue(title) {
@@ -3140,7 +3154,8 @@ async function generateOneUnlocked(prompt, chat, userId, negative = negativeBase
       negativePrompt: negative,
       width: direct.width,
       height: direct.height,
-      rotation: direct.masterRotation
+      rotation: direct.masterRotation,
+      userId
     });
     const filename = `ikarus_${Date.now()}.${result.mimeType === "image/jpeg" ? "jpg" : "png"}`;
     const uploaded = await uploadImageWithRetry(`data:${result.mimeType};base64,${result.base64}`, filename, chat, userId);

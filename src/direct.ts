@@ -47,6 +47,8 @@ export interface DirectGenerateInput {
    */
   width?: number
   height?: number
+  /** Lumiverse account owner for operator-scoped native runner sessions. */
+  userId: string
   /** Text-to-image rotation; 0 = upright. */
   rotation?: number
 }
@@ -87,6 +89,7 @@ function baseUrl(preset: DirectPreset): string {
   if (!url) throw new Error('Direct preset has no backend URL')
   return url.replace(/\/+$/, '')
 }
+
 
 /** `/sdapi/v1/...`, tolerating a URL that already ends in `/sdapi`. */
 export function apiPath(preset: DirectPreset, path: string): string {
@@ -139,6 +142,16 @@ async function request<T>(
   }
 }
 
+async function postOptions(preset: DirectPreset, patch: Record<string, unknown>): Promise<void> {
+  if (Object.keys(patch).length === 0) return
+  // A1111 answers 200 with `null`; the proxy may surface that as null/''.
+  await request(apiPath(preset, '/options'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+}
+
 async function readJson<T>(
   url: string,
   what: string,
@@ -189,15 +202,111 @@ export async function snapshotOptions(preset: DirectPreset): Promise<Record<stri
   return snapshot
 }
 
-async function postOptions(preset: DirectPreset, patch: Record<string, unknown>): Promise<void> {
-  if (Object.keys(patch).length === 0) return
-  // A1111 answers 200 with `null`; the proxy may surface that as null/''.
-  await request(apiPath(preset, '/options'), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(patch),
-  })
+async function generateForgeNative(
+  preset: DirectPreset,
+  body: Record<string, unknown>,
+  patch: Record<string, unknown>,
+  inputUserId: string,
+): Promise<{ base64: string; mimeType: string; applied: Record<string, unknown> }> {
+  const native = (spindle as import('lumiverse-spindle-types').SpindleAPI & {
+    nativeRunners?: {
+      start(options: { runnerId: string; userId: string }): Promise<{
+        call(payload: unknown): Promise<unknown>
+        stop(): Promise<void>
+      }>
+    }
+  }).nativeRunners
+  if (!native || typeof native.start !== 'function') {
+    throw new Error('Forge Native transport is unavailable on this Lumiverse host')
+  }
+
+  let runner: Awaited<ReturnType<typeof native.start>> | undefined
+  try {
+    runner = await native.start({ runnerId: 'forge', userId: inputUserId })
+    const started = await runner.call({
+      op: 'start',
+      baseUrl: baseUrl(preset),
+      body,
+      patch,
+      wanted: preset.model.trim(),
+      modelTimeoutMs: 180_000,
+    } as never) as { jobId?: string }
+    if (!started?.jobId) throw new Error('Forge Native transport did not return a job id')
+
+    const deadline = Date.now() + 300_000
+    let lastState = 'running'
+    // The runner hands the image over in CHUNK_CHARS slices so no single
+    // native-runner frame (capped at 1 MiB by the host) ever carries more than
+    // it can. Concatenating the slices in order reconstructs the exact base64
+    // Forge produced: nothing is resized, recompressed or re-encoded.
+    const parts: string[] = []
+    let received = 0
+    let total = -1
+    let applied: Record<string, unknown> = {}
+    let complete = false
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 500))
+      const status = await runner.call({ op: 'status', jobId: started.jobId } as never) as {
+        state?: string
+        done?: boolean
+        error?: string
+        chunk?: { index: number; total: number; data: string; done: boolean }
+        result?: { base64?: string; applied?: Record<string, unknown> }
+        applied?: Record<string, unknown>
+      }
+      lastState = String(status?.state ?? 'running')
+      if (lastState === 'error') throw new Error(status.error ?? 'Forge generation failed')
+
+      if (status?.applied && typeof status.applied === 'object') {
+        applied = { ...(status.applied as Record<string, unknown>) }
+      }
+
+      const chunk = status?.chunk
+      if (chunk && typeof chunk.data === 'string') {
+        if (chunk.index !== received) {
+          throw new Error(`Forge Native transport chunk order mismatch (expected ${received}, got ${chunk.index})`)
+        }
+        if (total < 0) total = chunk.total
+        else if (total !== chunk.total) {
+          throw new Error('Forge Native transport changed the image length mid-transfer')
+        }
+        parts.push(chunk.data)
+        received += chunk.data.length
+        if (chunk.done) {
+          complete = true
+          break
+        }
+        continue
+      }
+
+      // Older runner builds answered `status` with the whole image at once.
+      if (lastState === 'done') {
+        const whole = status.result?.base64
+        if (whole) {
+          parts.push(whole)
+          received += whole.length
+        }
+        applied = { ...(status.result?.applied ?? {}) }
+        complete = true
+        break
+      }
+    }
+    if (!complete) throw new Error(`Forge generation timed out after 300s (last state: ${lastState})`)
+    const base64 = parts.join('')
+    if (!base64) throw new Error('Forge Native transport returned no image')
+    if (total >= 0 && base64.length !== total) {
+      throw new Error(`Forge Native transport image was truncated (${base64.length} of ${total} characters)`)
+    }
+    return {
+      base64,
+      mimeType: mimeFromBase64(base64),
+      applied: { ...patch, ...applied },
+    }
+  } finally {
+    await runner?.stop().catch(() => undefined)
+  }
 }
+
 
 /**
  * Wait until the checkpoint the server reports matches the one we asked for.
@@ -351,62 +460,13 @@ export async function generateDirect(input: DirectGenerateInput): Promise<Direct
       }
     }
 
-    let snapshot: Record<string, unknown> | null = null
-    const wanted = preset.model.trim()
-
-    try {
-      snapshot = await snapshotOptions(preset)
-      const patch = optionsPatch(preset)
-
-      // Only pay for a model switch when it is actually a different model.
-      const changingModel = Boolean(wanted) && String(snapshot.sd_model_checkpoint ?? '') !== wanted
-      if (changingModel) {
-        await postOptions(preset, patch)
-        await waitForModel(preset, wanted)
-      } else {
-        // Same model: still apply VAE/modules/preset when they differ.
-        const needs =
-          (patch.sd_vae && patch.sd_vae !== snapshot.sd_vae) ||
-          (patch.forge_preset && patch.forge_preset !== snapshot.forge_preset) ||
-          (patch.forge_additional_modules &&
-            JSON.stringify(patch.forge_additional_modules) !== JSON.stringify(snapshot.forge_additional_modules))
-        if (needs) await postOptions(preset, patch)
-      }
-
-      const payload = await readJson<{ images?: string[]; detail?: unknown }>(
-        apiPath(preset, '/txt2img'),
-        'Generation',
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-        },
-      )
-      const base64 = Array.isArray(payload?.images) ? payload.images[0] : undefined
-      if (!base64 || typeof base64 !== 'string') {
-        throw new Error(`Backend returned no image: ${JSON.stringify(payload).slice(0, 240)}`)
-      }
-
-      return {
-        base64,
-        mimeType: mimeFromBase64(base64),
-        applied: { ...patch, width: body.width, height: body.height, steps: body.steps, cfg: body.cfg_scale },
-      }
-    } finally {
-      // Restore the model options the user had before we borrowed the backend.
-      // A failure here is reported by the caller's catch, not swallowed: it means
-      // their Forge UI is now on a different model than they think.
-      if (snapshot && preset.model.trim()) {
-        const current = await snapshotOptions(preset).catch(() => null)
-        const drifted = current
-          ? MODEL_KEYS.some((key) => JSON.stringify(current[key]) !== JSON.stringify(snapshot![key]))
-          : false
-        if (drifted) {
-          await postOptions(preset, snapshot).catch((err) => {
-            throw new Error(`Restoring the previous model failed: ${(err as Error)?.message ?? err}`)
-          })
-        }
-      }
+    const patch = optionsPatch(preset)
+    // Forge Neo is entirely owned by the native runner. This keeps the options
+    // switch, model-load wait, generation, and restoration out of spindle.cors().
+    const result = await generateForgeNative(preset, body, patch, input.userId)
+    return {
+      ...result,
+      applied: { ...result.applied, width: body.width, height: body.height, steps: body.steps, cfg: body.cfg_scale },
     }
   })
 }

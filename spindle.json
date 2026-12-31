@@ -17,9 +17,12 @@
     "presets",
     "macro_interceptor",
     "ui_panels",
-    "cors_proxy"
+    "cors_proxy",
+    "native_execution"
   ],
   "entry_backend": "dist/backend.js",
   "entry_frontend": "dist/frontend.js",
-  "minimum_lumiverse_version": "1.3.0"
+  "native_runners": {
+    "forge": "dist/forge-native-runner.js"
+  }
 }
